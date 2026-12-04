@@ -22,9 +22,9 @@ except ImportError:  # 兼容按顶层模块加载的宿主
 class DirectoryStoragedlovew(_PluginBase):
     # 插件元数据
     plugin_name = "目录存储 -dlovew"
-    plugin_desc = "按目录分别展示存储总量与已用空间，提供仪表盘小组件。"
+    plugin_desc = "按目录分别展示存储总量、已用与剩余空间，提供仪表盘小组件。"
     plugin_icon = "directory_storage.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "dlovew"
     author_url = "https://github.com/dlovew"
     plugin_config_prefix = "directorystoragedlovew_"
@@ -242,7 +242,7 @@ class DirectoryStoragedlovew(_PluginBase):
             }]
         nodes: List[dict] = []
         for row in rows:
-            detail = f"可用 {format_size(row['free'])}　已用 {row['percent']:.1f}%"
+            detail = f"已用 {row['percent']:.1f}%"
             if self._show_path and not compact:
                 detail = f"{row['path']}　{detail}"
             nodes.append({
@@ -260,9 +260,17 @@ class DirectoryStoragedlovew(_PluginBase):
                                                  'text-overflow:ellipsis')},
                              'text': row['label']},
                             {'component': 'div',
-                             'props': {'class': 'text-caption text-medium-emphasis',
-                                       'style': 'white-space:nowrap'},
-                             'text': f"{format_size(row['used'])} / {format_size(row['total'])}"},
+                             'props': {'style': ('text-align:right;white-space:nowrap;'
+                                                 'flex-shrink:0')},
+                             'content': [
+                                 {'component': 'div',
+                                  'props': {'class': 'text-caption text-medium-emphasis'},
+                                  'text': f"{format_size(row['used'])} / {format_size(row['total'])}"},
+                                 {'component': 'div',
+                                  'props': {'class': 'text-body-2 font-weight-medium',
+                                            'style': f"color:{row['color']}"},
+                                  'text': f"剩余 {format_size(row['free'])}"},
+                             ]},
                         ],
                     },
                     {
