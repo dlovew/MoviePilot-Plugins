@@ -1,5 +1,7 @@
+import hashlib
 import os
 import re
+import time
 from datetime import datetime, timedelta
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,6 +13,7 @@ from apscheduler.triggers.cron import CronTrigger
 from lxml import etree
 
 from app.application.torrent.download import TorrentHelper
+from app import schemas
 from app.db.oper.site import SiteOper
 from app.schemas import ServiceInfo
 from app.schemas.types import EventType, MessageType
@@ -33,7 +36,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "3.0.3"
+    plugin_version = "3.2.0"
     # 插件作者
     plugin_author = "dlovew"
     # 作者主页
@@ -88,19 +91,37 @@ class IYUUAutoSeeddlovew(_PluginBase):
         "//a[contains(@href, 'download.php?id=')]/@href",
         "//a[@class='index'][contains(@href, '/dl/')]/@href",
     ]
+    # 详情页取种时最多尝试的候选链接数
+    _page_candidate_limit = 8
     # 待校全种子hash清单
     _recheck_torrents = {}
     _is_recheck_running = False
     # 已自动补发校验的种子hash，避免重复补发
     _auto_rechecked = set()
-    # 辅种缓存，出错的种子不再重复辅种，可清除
+    # 本轮失败缓存，仅本次任务内跳过，下一轮重新尝试
     _error_caches = []
     # 辅种缓存，辅种成功的种子，可清除
     _success_caches = []
-    # 辅种缓存，出错的种子不再重复辅种，且无法清除。种子被删除404等情况
-    _permanent_error_caches = []
+    # 失败缓存：hash -> {"expire": 过期时间戳, "tries": 已重试次数}，expire 为 0 表示永久失效
+    _permanent_error_caches = {}
+    # 取种链接获取失败的原因，供上层输出可排查的日志
+    _enclosure_error = ""
+    # 本轮已确认不可用的站点，本轮跳过其余候选，不判种子失效
+    _site_down = set()
+    # 退避重试间隔与最大次数：满次数才判失效
+    _failed_cache_ttl = 3 * 24 * 3600
+    _failed_cache_max_retries = 5
     # 辅种缓存最大保存条数，避免长期运行时配置缓存无限增长
     _seed_cache_max_items = 10000
+    # 失败明细最多保留条数
+    _fail_record_max_items = 200
+    # 失败明细，供数据页展示
+    _fail_records = []
+    # 本轮各站点成功/失败计数
+    _run_site_stats = {}
+    # 本轮开始时间
+    _run_started_at = None
+    _run_start_ts = 0
     # 辅种计数
     total = 0
     realtotal = 0
@@ -112,7 +133,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
     def init_plugin(self, config: dict = None):
         self._error_caches = []
         self._success_caches = []
-        self._permanent_error_caches = []
+        self._permanent_error_caches = {}
 
         # 读取配置
         if config:
@@ -136,7 +157,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
             self._size = float(config.get("size")) if config.get("size") else 0
             self._clearcache = config.get("clearcache")
             self._permanent_error_caches = (
-                [] if self._clearcache else list(config.get("permanent_error_caches") or [])
+                {} if self._clearcache else self.__load_seed_cache(config.get("permanent_error_caches"))
             )
             self._error_caches = [] if self._clearcache else list(config.get("error_caches") or [])
             self._success_caches = [] if self._clearcache else list(config.get("success_caches") or [])
@@ -159,6 +180,12 @@ class IYUUAutoSeeddlovew(_PluginBase):
         self._hash_names = {}
         self._api_bases = {}
         self._account_downhashes = {}
+        self._run_site_stats = {}
+        self._run_started_at = None
+        self._run_start_ts = 0
+        # 失败明细持久化在插件数据中，重启后数据页仍可查看
+        fail_records = self.get_data(key='fail_records') or []
+        self._fail_records = fail_records if isinstance(fail_records, list) else []
 
         # 启动定时任务 & 立即运行一次
         if self.get_state() or self._onlyonce:
@@ -240,7 +267,15 @@ class IYUUAutoSeeddlovew(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        return []
+        return [
+            {
+                "path": "/clear_failures",
+                "endpoint": self.clear_failures,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "清空辅种失败明细，不影响成功缓存与失败缓存"
+            }
+        ]
 
     def get_service(self) -> List[Dict[str, Any]]:
         """
@@ -699,7 +734,226 @@ class IYUUAutoSeeddlovew(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        return []
+        """
+        拼装辅种数据页：运行统计、站点统计与失败明细
+        """
+        try:
+            stats = self.get_data(key='last_run') or {}
+            if not isinstance(stats, dict):
+                stats = {}
+            records = self._fail_records or self.get_data(key='fail_records') or []
+            if not isinstance(records, list):
+                records = []
+            records = [item for item in records if isinstance(item, dict)]
+            records = sorted(records, key=lambda item: str(item.get("time") or ""), reverse=True)
+
+            def duration_text(seconds) -> str:
+                try:
+                    seconds = int(seconds or 0)
+                except (TypeError, ValueError):
+                    return "-"
+                if seconds >= 3600:
+                    return f"{seconds // 3600} 小时 {seconds % 3600 // 60} 分"
+                if seconds >= 60:
+                    return f"{seconds // 60} 分 {seconds % 60} 秒"
+                return f"{seconds} 秒"
+
+            def stat_card(label: str, value, color: str) -> dict:
+                return {
+                    "component": "VCol",
+                    "props": {"cols": 6, "sm": 4, "md": 2},
+                    "content": [{
+                        "component": "VCard",
+                        "props": {"variant": "tonal", "color": color, "class": "pa-3"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption"}, "text": label},
+                            {"component": "div", "props": {"class": "text-h6"},
+                             "text": "-" if value is None else str(value)},
+                        ],
+                    }],
+                }
+
+            run_count = stats.get("run_count") or 0
+            if stats:
+                summary = (f"上次运行：{stats.get('start_time') or '-'} ~ {stats.get('end_time') or '-'}"
+                           f"　耗时 {duration_text(stats.get('duration'))}　第 {run_count} 次运行")
+            else:
+                summary = "暂未运行过辅种任务，运行一次后可在此查看统计与失败明细。"
+
+            blocks = [
+                {"component": "VAlert",
+                 "props": {"type": "info", "variant": "tonal", "title": "IYUU 自动辅种统计",
+                           "text": summary}},
+                {"component": "VRow", "props": {"class": "mt-3"}, "content": [
+                    stat_card("可辅种总数", stats.get("total"), "primary"),
+                    stat_card("实际检查", stats.get("realtotal"), "info"),
+                    stat_card("成功", stats.get("success"), "success"),
+                    stat_card("已存在", stats.get("exist"), "secondary"),
+                    stat_card("失败", stats.get("fail"), "error"),
+                    stat_card("缓存跳过", stats.get("cached"), "warning"),
+                ]},
+            ]
+
+            # 缓存与运行期状态
+            recheck_count = sum(len(items or []) for items in self._recheck_torrents.values())
+            blocks.append({
+                "component": "div",
+                "props": {"class": "d-flex flex-wrap ga-2 my-3"},
+                "content": [
+                    {"component": "VChip", "props": {"size": "small", "variant": "tonal", "color": "success"},
+                     "text": f"成功缓存 {len(self._success_caches)}"},
+                    {"component": "VChip", "props": {"size": "small", "variant": "tonal", "color": "warning"},
+                     "text": f"失败缓存 {len(self._permanent_error_caches)}"},
+                    {"component": "VChip", "props": {"size": "small", "variant": "tonal", "color": "info"},
+                     "text": f"待校验 {recheck_count}"},
+                    {"component": "VChip", "props": {"size": "small", "variant": "tonal"},
+                     "text": f"失败明细 {len(records)}"},
+                ],
+            })
+
+            # 站点统计
+            sites = stats.get("sites") if isinstance(stats.get("sites"), dict) else {}
+            if sites:
+                rows = []
+                for name, value in list(sites.items())[:30]:
+                    value = value if isinstance(value, dict) else {}
+                    rows.append({
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": str(name)},
+                            {"component": "td", "text": str(value.get("success") or 0)},
+                            {"component": "td", "text": str(value.get("fail") or 0)},
+                        ],
+                    })
+                blocks.append({
+                    "component": "VCard",
+                    "props": {"variant": "outlined", "class": "mb-3 pa-3"},
+                    "content": [
+                        {"component": "div", "props": {"class": "text-subtitle-1 mb-2"},
+                         "text": "站点统计（上次运行）"},
+                        {"component": "VTable", "props": {"hover": True, "density": "compact"},
+                         "content": [
+                             {"component": "thead", "content": [{
+                                 "component": "tr",
+                                 "content": [
+                                     {"component": "th", "text": "站点"},
+                                     {"component": "th", "text": "成功"},
+                                     {"component": "th", "text": "失败"},
+                                 ],
+                             }]},
+                             {"component": "tbody", "content": rows},
+                         ]},
+                    ],
+                })
+
+            # 失败明细
+            if not records:
+                blocks.append({
+                    "component": "VAlert",
+                    "props": {"type": "success", "variant": "tonal",
+                              "text": "暂无失败记录。取种失败或添加任务失败时会记录在这里。"},
+                })
+            else:
+                rows = []
+                for item in records[:80]:
+                    item = item if isinstance(item, dict) else {}
+                    hash_str = str(item.get("info_hash") or "")
+                    title = str(item.get("title") or "")
+                    seed_text = title or hash_str or "-"
+                    reason = str(item.get("reason") or "未返回原因")
+                    retry = str(item.get("retry") or "")
+                    count = int(item.get("count") or 1)
+                    if retry:
+                        reason = f"{reason}（{retry}）"
+                    if count > 1:
+                        reason = f"{reason} ×{count}"
+                    if item.get("permanent"):
+                        reason = f"【永久失效】{reason}"
+                    seed_cell = {"component": "td",
+                                 "props": {"style": "white-space:normal;max-width:260px"},
+                                 "content": [
+                                     {"component": "div", "text": seed_text},
+                                     {"component": "div",
+                                      "props": {"class": "text-caption text-medium-emphasis"},
+                                      "text": hash_str[:16] if title else ""},
+                                 ]}
+                    url = str(item.get("url") or "")
+                    if url:
+                        link_cell = {"component": "td", "content": [{
+                            "component": "a",
+                            "props": {"href": url, "target": "_blank",
+                                      "rel": "noopener noreferrer"},
+                            "text": "打开站点",
+                        }]}
+                    else:
+                        link_cell = {"component": "td", "text": "-"}
+                    rows.append({
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "props": {"style": "white-space:nowrap"},
+                             "text": str(item.get("time") or "-")},
+                            {"component": "td", "text": str(item.get("site") or "-")},
+                            seed_cell,
+                            {"component": "td",
+                             "props": {"style": "white-space:normal;max-width:320px"},
+                             "text": reason},
+                            link_cell,
+                        ],
+                    })
+                title = f"失败记录（{len(records)}）"
+                if len(records) > 80:
+                    title += "，仅显示最近 80 条"
+                blocks.append({
+                    "component": "VCard",
+                    "props": {"variant": "outlined", "class": "pa-3"},
+                    "content": [
+                        {"component": "div",
+                         "props": {"class": "d-flex align-center justify-space-between mb-2"},
+                         "content": [
+                             {"component": "div", "props": {"class": "text-subtitle-1"}, "text": title},
+                             {"component": "VBtn",
+                              "props": {"size": "small", "color": "error", "variant": "text"},
+                              "text": "清空失败记录",
+                              "events": {"click": {
+                                  "api": f"plugin/{self.__class__.__name__}/clear_failures",
+                                  "method": "get",
+                                  "params": {},
+                              }}},
+                         ]},
+                        {"component": "div",
+                         "props": {"class": "text-caption text-medium-emphasis mb-2"},
+                         "text": "失败明细最多保留最近 200 条，同一站点同一 info_hash 只保留最新一条并累加次数。"},
+                        {"component": "VTable", "props": {"hover": True, "density": "compact"},
+                         "content": [
+                             {"component": "thead", "content": [{
+                                 "component": "tr",
+                                 "content": [
+                                     {"component": "th", "text": "时间"},
+                                     {"component": "th", "text": "站点"},
+                                     {"component": "th", "text": "种子"},
+                                     {"component": "th", "text": "原因"},
+                                     {"component": "th", "text": "链接"},
+                                 ],
+                             }]},
+                             {"component": "tbody", "content": rows},
+                         ]},
+                    ],
+                })
+
+            return [{
+                "component": "div",
+                "props": {"style": "width:100%;box-sizing:border-box;padding:0.75rem 1.25rem;overflow-x:auto"},
+                "content": blocks,
+            }]
+        except Exception as err:
+            logger.error(f"拼装辅种数据页失败：{err}")
+            return [{"component": "div", "text": "数据页加载失败，请查看插件日志"}]
+
+    def clear_failures(self):
+        """清空辅种失败明细，不影响成功缓存与失败缓存"""
+        self._fail_records = []
+        self.save_data(key='fail_records', value=[])
+        return schemas.Response(success=True, message="失败记录已清空")
 
     def __update_config(self):
         self.update_config({
@@ -727,11 +981,46 @@ class IYUUAutoSeeddlovew(_PluginBase):
             "permanent_error_caches": self._permanent_error_caches
         })
 
-    def __trim_seed_cache(self, cache: list):
+    @staticmethod
+    def __load_seed_cache(raw) -> dict:
         """
-        去重并限制辅种缓存大小，避免长期任务把配置缓存无限撑大。
+        读入失败缓存，结构为 hash→{"expire": 过期时间戳, "tries": 重试次数}；
+        expire 为 0 表示永久失效。旧版永久禁用清单按永久处理，其余无法识别的条目丢弃重试。
+        """
+        cache = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if not isinstance(value, dict) or "expire" not in value:
+                    continue
+                try:
+                    expire = float(value["expire"] or 0)
+                    tries = int(value.get("tries") or 0)
+                except (TypeError, ValueError):
+                    continue
+                cache[str(key)] = {"expire": expire, "tries": max(tries, 0)}
+        elif isinstance(raw, list):
+            # 旧版只有永久失效清单，保持原有语义
+            for item in raw:
+                if item:
+                    cache[str(item)] = {"expire": 0.0, "tries": 0}
+        return cache
+
+    def __trim_seed_cache(self, cache):
+        """
+        限制缓存条数，避免长期任务把配置缓存无限撑大；字典缓存优先淘汰最早过期的条目。
         """
         if not cache:
+            return
+        if isinstance(cache, dict):
+            overflow = len(cache) - self._seed_cache_max_items
+            if overflow <= 0:
+                return
+            expiring = sorted((entry.get("expire") or 0, key)
+                              for key, entry in cache.items() if entry.get("expire"))
+            for _, key in expiring[:overflow]:
+                cache.pop(key, None)
+            for key in list(cache)[:max(0, len(cache) - self._seed_cache_max_items)]:
+                cache.pop(key, None)
             return
         unique_cache = []
         seen = set()
@@ -743,15 +1032,190 @@ class IYUUAutoSeeddlovew(_PluginBase):
         unique_cache.reverse()
         cache[:] = unique_cache[-self._seed_cache_max_items:]
 
-    def __append_seed_cache(self, cache: list, value: str):
+    def __append_seed_cache(self, cache, value: str, ttl: float = 0, tries: int = 0):
         """
-        写入辅种缓存并保持上限，重复值只保留一份。
+        写入辅种缓存并保持上限，ttl 为 0 表示永久。
         """
         if not value:
             return
-        if value not in cache:
+        if isinstance(cache, dict):
+            cache[value] = {"expire": time.time() + ttl if ttl else 0.0, "tries": int(tries or 0)}
+        elif value not in cache:
             cache.append(value)
         self.__trim_seed_cache(cache)
+
+    @staticmethod
+    def __cache_hit(cache, value: str) -> bool:
+        """判断缓存是否命中，过期条目视为未命中。"""
+        if not value:
+            return False
+        if isinstance(cache, dict):
+            entry = cache.get(value)
+            if not entry:
+                return False
+            expire = entry.get("expire") or 0
+            return not expire or expire > time.time()
+        return value in cache
+
+    @staticmethod
+    def __is_permanent_torrent_error(error_msg: Optional[str]) -> bool:
+        """
+        只有明确提示资源不存在才永久缓存；解析失败、流控、网络抖动都允许下一轮重试。
+        """
+        message = (error_msg or "").lower()
+        return any(marker in message for marker in ("404", "not found"))
+
+    @staticmethod
+    def __is_transient_torrent_error(error_msg: Optional[str]) -> bool:
+        """
+        判断站点侧暂时异常：5xx、超时、连接失败与限流不代表种子失效。
+        """
+        message = (error_msg or "").lower()
+        if any(marker in message for marker in ("timeout", "timed out", "connection", "ssl", "proxy", "429")):
+            return True
+        return bool(re.search(r"\b5\d\d\b", message))
+
+    def __record_failure(self, info_hash: str, site_name: Optional[str], reason: str,
+                         seed: Optional[dict] = None, site: Optional[dict] = None,
+                         permanent: bool = False, retry: str = ""):
+        """
+        记录一条失败明细，同一站点同一 info_hash 只保留最新一条并累加次数
+        """
+        try:
+            hash_str = str(info_hash or "").strip()
+            if not hash_str:
+                return
+            name = str(site_name or "未知站点")
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            url = ""
+            if seed and site:
+                try:
+                    url = self.__details_page_url(seed=seed, site=site)
+                except Exception:
+                    url = ""
+            title = str(self._hash_names.get(hash_str) or "")[:100]
+            record = {
+                "key": f"{name}|{hash_str}",
+                "time": now,
+                "site": name,
+                "info_hash": hash_str,
+                "torrent_id": seed.get("torrent_id") if seed else "",
+                "title": title,
+                "reason": str(reason or "未返回原因")[:300],
+                "url": url[:500],
+                "permanent": bool(permanent),
+                "retry": str(retry or ""),
+            }
+            existing = None
+            for item in self._fail_records:
+                if item.get("key") == record["key"]:
+                    existing = item
+                    break
+            if existing:
+                record["count"] = int(existing.get("count") or 0) + 1
+                # 名称、链接与种子 ID 只在本次能取到时更新，避免覆盖历史有效信息
+                for key in ("title", "url", "torrent_id"):
+                    if not record.get(key) and existing.get(key):
+                        record[key] = existing[key]
+                self._fail_records.remove(existing)
+            else:
+                record["count"] = 1
+            self._fail_records.append(record)
+            self._fail_records = self._fail_records[-self._fail_record_max_items:]
+            site_stat = self._run_site_stats.setdefault(name, {"success": 0, "fail": 0})
+            site_stat["fail"] = int(site_stat.get("fail") or 0) + 1
+        except Exception as err:
+            logger.warning(f"记录辅种失败明细失败：{err}")
+
+    def __save_fail_records(self):
+        try:
+            self.save_data(key='fail_records', value=self._fail_records[-self._fail_record_max_items:])
+        except Exception as err:
+            logger.warning(f"保存辅种失败明细失败：{err}")
+
+    def __drop_failure_record(self, site_name: Optional[str], info_hash: str):
+        """辅种成功后移除该站点该种子的失败明细，避免数据页残留已解决的问题"""
+        key = f"{str(site_name or '未知站点')}|{info_hash}"
+        self._fail_records = [
+            item for item in self._fail_records
+            if not isinstance(item, dict)
+            or (item.get("key") or f"{str(item.get('site') or '未知站点')}|{item.get('info_hash')}") != key
+        ]
+
+    def __save_run_stats(self):
+        """
+        保存本轮辅种统计，供数据页展示
+        """
+        if not self._run_started_at:
+            return
+        try:
+            previous = self.get_data(key='last_run') or {}
+            if not isinstance(previous, dict):
+                previous = {}
+            sites = sorted(self._run_site_stats.items(),
+                           key=lambda item: (-int((item[1] or {}).get("fail") or 0),
+                                             -int((item[1] or {}).get("success") or 0)))
+            stats = {
+                "start_time": self._run_started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "duration": int(time.time() - self._run_start_ts) if self._run_start_ts else 0,
+                "run_count": int(previous.get("run_count") or 0) + 1,
+                "total": self.total,
+                "realtotal": self.realtotal,
+                "success": self.success,
+                "exist": self.exist,
+                "fail": self.fail,
+                "cached": self.cached,
+                "sites": dict(sites[:50]),
+                "fail_records": len(self._fail_records),
+            }
+            self.save_data(key='last_run', value=stats)
+        except Exception as err:
+            logger.warning(f"保存辅种统计失败：{err}")
+        self.__save_fail_records()
+
+    def __register_seed_failure(self, info_hash: str, site_name: Optional[str], reason: str,
+                                domain: str = "", permanent: bool = False,
+                                seed: Optional[dict] = None, site: Optional[dict] = None):
+        """
+        记录一次取种失败：资源缺失永久缓存，站点暂时异常只跳过本轮，其余按天退避重试。
+        """
+        self.fail += 1
+        reason = (reason or "未返回原因").strip() or "未返回原因"
+        name = site_name or "未知站点"
+        if permanent or self.__is_permanent_torrent_error(reason):
+            self.__append_seed_cache(self._permanent_error_caches, info_hash)
+            self.__record_failure(info_hash, name, reason, seed=seed, site=site,
+                                  permanent=True, retry="永久失效")
+            logger.error(f"{name} 取种失败：{reason}（已按永久失效缓存）")
+            return
+        if self.__is_transient_torrent_error(reason):
+            self.__append_seed_cache(self._error_caches, info_hash)
+            self.cached += 1
+            # 5xx 与限流多为整站问题，本轮跳过该站其余候选，避免逐个种子重复撞
+            if domain and (re.search(r"\b5\d\d\b", reason) or "429" in reason):
+                self._site_down.add(domain)
+            self.__record_failure(info_hash, name, reason, seed=seed, site=site,
+                                  retry="本轮跳过，下一轮重试")
+            logger.error(f"{name} 取种失败：{reason}（本轮跳过，下一轮重试）")
+            return
+        entry = self._permanent_error_caches.get(info_hash) or {}
+        if entry.get("expire") == 0:
+            return
+        tries = int(entry.get("tries") or 0) + 1
+        if tries >= self._failed_cache_max_retries:
+            self.__append_seed_cache(self._permanent_error_caches, info_hash)
+            self.__record_failure(info_hash, name, reason, seed=seed, site=site,
+                                  permanent=True, retry=f"第 {tries} 次，已判失效")
+            logger.error(f"{name} 取种失败：{reason}（第 {tries} 次，已判失效）")
+            return
+        self.__append_seed_cache(self._permanent_error_caches, info_hash,
+                                 self._failed_cache_ttl, tries)
+        self.cached += 1
+        self.__record_failure(info_hash, name, reason, seed=seed, site=site,
+                              retry=f"第 {tries} 次，{self._failed_cache_ttl // 86400} 天后重试")
+        logger.error(f"{name} 取种失败：{reason}"
+                     f"（第 {tries} 次，{self._failed_cache_ttl // 86400} 天后重试）")
 
     def auto_seed(self):
         """
@@ -763,6 +1227,13 @@ class IYUUAutoSeeddlovew(_PluginBase):
         # 端点失败与 rsskey 缓存只在单次任务内有效，避免一次失败固化为长期失败
         self._api_bases = {key: value for key, value in self._api_bases.items() if isinstance(value, str)}
         self._rss_keys = {}
+        # 本轮失败缓存只用于本轮内去重，下一轮重新给站点机会
+        self._error_caches = []
+        self._site_down = set()
+        # 本轮统计起点
+        self._run_started_at = datetime.now()
+        self._run_start_ts = time.time()
+        self._run_site_stats = {}
 
         # 计数器初始化
         self.total = 0
@@ -789,6 +1260,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
             for torrent in torrents:
                 if self._event.is_set():
                     logger.info(f"辅种服务停止")
+                    self.__save_run_stats()
                     return
                 # 获取种子hash
                 hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
@@ -797,7 +1269,8 @@ class IYUUAutoSeeddlovew(_PluginBase):
                 torrent_name = self.__get_torrent_name(torrent=torrent, dl_type=service.type)
                 if hash_str and torrent_name:
                     self._hash_names[hash_str] = torrent_name
-                if hash_str in self._error_caches or hash_str in self._permanent_error_caches:
+                if self.__cache_hit(self._error_caches, hash_str) \
+                        or self.__cache_hit(self._permanent_error_caches, hash_str):
                     logger.info(f"种子 {hash_str} 辅种失败且已缓存，跳过 ...")
                     continue
                 save_path = self.__get_save_path(torrent=torrent, dl_type=service.type)
@@ -862,6 +1335,8 @@ class IYUUAutoSeeddlovew(_PluginBase):
 
         # 保存缓存
         self.__update_config()
+        # 保存本轮统计与失败明细
+        self.__save_run_stats()
         # 发送消息
         if self._notify:
             if self.success or self.fail:
@@ -996,10 +1471,11 @@ class IYUUAutoSeeddlovew(_PluginBase):
                 if seed.get("info_hash") in completed_hashes_downloader:
                     logger.info(f"{seed.get('info_hash')} 已在下载器中，跳过 ...")
                     continue
-                if seed.get("info_hash") in self._success_caches:
+                if self.__cache_hit(self._success_caches, seed.get("info_hash")):
                     logger.info(f"{seed.get('info_hash')} 已处理过辅种，跳过 ...")
                     continue
-                if seed.get("info_hash") in self._error_caches or seed.get("info_hash") in self._permanent_error_caches:
+                if self.__cache_hit(self._error_caches, seed.get("info_hash")) \
+                        or self.__cache_hit(self._permanent_error_caches, seed.get("info_hash")):
                     logger.info(f"种子 {seed.get('info_hash')} 辅种失败且已缓存，跳过 ...")
                     continue
                 # 添加任务 如果配置了主辅分离使用辅种下载器
@@ -1022,6 +1498,8 @@ class IYUUAutoSeeddlovew(_PluginBase):
                                     downloader=service.name,
                                     success_torrents=success_torrents)
 
+        # 每个批次结束落盘一次失败明细，便于运行中查看数据页
+        self.__save_fail_records()
         logger.info(f"下载器 {service.name} 辅种本批次完成")
 
     def __save_history(self, current_hash: str, downloader: str, success_torrents: []):
@@ -1077,7 +1555,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
             logger.warning(str(e))
 
     def __download(self, service: ServiceInfo, content: bytes,
-                   save_path: str, save_category: str, site_name: str) -> Optional[str]:
+                   save_path: str, save_category: str, site_name: str) -> Tuple[Optional[str], bool]:
 
         torrent_tags = self._labelsafterseed.split(',')
 
@@ -1087,6 +1565,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
 
         """
         添加下载任务
+        :return: 任务标识与任务是否已提交到下载器；已提交但未取到标识时不应记入失败缓存
         """
         if service.type == "qbittorrent":
             # 生成随机Tag
@@ -1098,27 +1577,39 @@ class IYUUAutoSeeddlovew(_PluginBase):
             # 开启自动分类管理时 ATM 会覆盖 save_path，辅种落到分类目录而非原种路径，
             # 原种文件不复用即表现为“文件丢失”。
             force_reuse = bool(self._reuse_save_path)
-            state = service.instance.add_torrent(content=content,
-                                                 download_dir=save_path,
-                                                 is_paused=True,
-                                                 tag=torrent_tags,
-                                                 category=None if force_reuse else save_category,
-                                                 is_skip_checking=self._skipverify,
-                                                 ignore_category_check=not force_reuse)
-            if not state:
-                return None
+            result = service.instance.add_torrent(content=content,
+                                                  download_dir=save_path,
+                                                  is_paused=True,
+                                                  tag=torrent_tags,
+                                                  category=None if force_reuse else save_category,
+                                                  is_skip_checking=self._skipverify,
+                                                  ignore_category_check=not force_reuse)
+            # 兼容宿主返回布尔值或 (是否添加, 任务标识列表) 两种形态
+            if isinstance(result, tuple):
+                added, torrent_ids = result
+                added = bool(added)
             else:
-                # 获取种子Hash
+                added, torrent_ids = bool(result), []
+            if not added:
+                logger.error(f"{service.name} 下载任务添加失败")
+                return None, False
+            # 优先使用添加响应里的任务标识，取不到再按临时标签查询
+            torrent_hash = str(torrent_ids[0]) if torrent_ids else ""
+            if not torrent_hash:
                 torrent_hash = service.instance.get_torrent_id_by_tag(tags=tag)
-                if not torrent_hash:
-                    logger.error(f"{service.name} 下载任务添加成功，但获取任务信息失败！")
-                    return None
-                # 强制复用路径时分类未在添加时下发(ATM已关闭)，此处补设；
-                # ATM 关闭下修改分类不会触发文件移动，save_path 保持不变
-                if force_reuse and save_category:
-                    service.instance.set_torrent_category(hash_string=torrent_hash,
-                                                          category=save_category)
-            return torrent_hash
+            if not torrent_hash:
+                logger.error(f"{service.name} 下载任务已添加，但获取任务信息失败！")
+                # 任务已入库只是取不到标识，仍要删掉临时标签定义
+                self.__drop_temp_tag(service.instance, service.name, "", tag)
+                return None, True
+            # 强制复用路径时分类未在添加时下发(ATM已关闭)，此处补设；
+            # ATM 关闭下修改分类不会触发文件移动，save_path 保持不变
+            if force_reuse and save_category:
+                service.instance.set_torrent_category(hash_string=torrent_hash,
+                                                      category=save_category)
+            # 临时标签只用于定位本次添加的任务，定位完成后连同标签定义一起删除
+            self.__drop_temp_tag(service.instance, service.name, torrent_hash, tag)
+            return torrent_hash, True
         elif service.type == "transmission":
             # 添加任务
             torrent = service.instance.add_torrent(content=content,
@@ -1126,12 +1617,44 @@ class IYUUAutoSeeddlovew(_PluginBase):
                                                    is_paused=True,
                                                    labels=torrent_tags)
             if not torrent:
-                return None
-            else:
-                return torrent.hashString
+                return None, False
+            return torrent.hashString, True
 
         logger.error(f"不支持的下载器：{service.type}")
-        return None
+        return None, False
+
+    def __drop_temp_tag(self, instance, name: str, torrent_hash: str, tag: str) -> None:
+        """
+        摘除本次添加用的临时标签，无法定位任务时退化为仅删除全局标签定义
+        """
+        drop = getattr(instance, "delete_torrents_tag", None)
+        if drop:
+            attempts = ([{"ids": torrent_hash, "tag": tag}, {"ids": None, "tag": tag}]
+                        if torrent_hash else [{"ids": None, "tag": tag}])
+            for index, kwargs in enumerate(attempts):
+                try:
+                    if not drop(**kwargs):
+                        continue
+                except Exception as err:
+                    logger.debug(f"{name} 摘除临时标签失败：{err}")
+                    continue
+                if index == 0 and torrent_hash:
+                    # 宿主删定义的结果不参与返回值，补删一次确保定义落地删除
+                    try:
+                        drop(ids=None, tag=tag)
+                    except Exception as err:
+                        logger.debug(f"{name} 补删临时标签定义失败：{err}")
+                return
+            logger.warning(f"{name} 临时标签 {tag} 未能确认删除")
+            return
+        remove = getattr(instance, "remove_torrents_tag", None)
+        if not remove:
+            return
+        try:
+            if not remove(ids=torrent_hash, tag=tag):
+                logger.warning(f"{name} 临时标签 {tag} 未能确认移除")
+        except Exception as err:
+            logger.debug(f"{name} 移除临时标签失败：{err}")
 
     def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str):
         """
@@ -1147,10 +1670,14 @@ class IYUUAutoSeeddlovew(_PluginBase):
         # 获取种子站点及下载地址模板
         site_url, download_page = self.iyuu_helper.get_torrent_url(seed.get("sid"))
         if not site_url or not download_page:
-            # 加入缓存
+            # IYUU 缺少站点模板属于站点层面问题，不判种子失效
             self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
             self.fail += 1
             self.cached += 1
+            reason = f"IYUU 未返回该站点（sid={seed.get('sid')}）的下载模板"
+            self.__record_failure(seed.get("info_hash"), "IYUU 站点未配置", reason,
+                                  seed=seed, retry="站点模板缺失")
+            logger.warning(f"{reason}，跳过：{seed.get('torrent_id')}")
             return False
         # 查询站点
         site_domain = StringUtils.get_url_domain(site_url)
@@ -1161,7 +1688,8 @@ class IYUUAutoSeeddlovew(_PluginBase):
             # 域名对不上时按 IYUU 站点信息兜底，站点改名换域名后无需改代码
             site_info = self.__get_site_by_iyuu(seed.get("sid"), sites_helper)
             if site_info and site_info.get('url'):
-                site_domain = site_info.get('domain')
+                # domain 键实为站点地址，按同口径归一后再作键使用
+                site_domain = StringUtils.get_url_domain(site_info.get('domain') or site_info.get('url'))
                 logger.debug(f"辅种站点按IYUU站点信息匹配：{site_domain}")
             else:
                 site_info = None
@@ -1171,6 +1699,10 @@ class IYUUAutoSeeddlovew(_PluginBase):
         if self._sites and site_info.get('id') not in self._sites:
             logger.info("当前站点不在选择的辅种站点范围，跳过 ...")
             return False
+        # 本轮已确认不可用（5xx、限流或流控）的站点，跳过其余候选，下一轮重新尝试
+        if site_domain in self._site_down:
+            logger.debug(f"{site_info.get('name')} 本轮已判定不可用，跳过剩余候选 ...")
+            return False
         self.realtotal += 1
         # 查询hash值是否已经在下载器中
         downloader_obj = service.instance
@@ -1178,89 +1710,120 @@ class IYUUAutoSeeddlovew(_PluginBase):
         if torrent_info:
             logger.info(f"{seed.get('info_hash')} 已在下载器中，跳过 ...")
             self.exist += 1
+            self.__adopt_recheck_torrents(service=service, torrent=torrent_info[0])
             return False
-        # 站点流控
+        # 站点流控：本轮跳过，下一轮重新尝试
         check, checkmsg = sites_helper.check(site_domain)
         if check:
             logger.warning(checkmsg)
+            self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
+            self.__record_failure(seed.get("info_hash"), site_info.get("name"),
+                                  f"站点流控：{checkmsg}", seed=seed, site=site_info,
+                                  retry="本轮跳过")
+            self._site_down.add(site_domain)
             self.fail += 1
+            self.cached += 1
             return False
         # 下载种子
         torrent_url, use_cookie = self.__get_download_url(seed=seed,
                                                           site=site_info,
                                                           base_url=download_page)
         if not torrent_url:
-            # 加入失败缓存
-            self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
-            self.fail += 1
-            self.cached += 1
+            # 拿不到取种链接通常与站点凭据或接口有关，按失败原因分类
+            self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"),
+                                         self._enclosure_error or "未获取到取种链接",
+                                         domain=site_domain, seed=seed, site=site_info)
             return False
-        # 强制使用Https
-        if self.__need_https_param(torrent_url):
-            if "?" in torrent_url:
-                torrent_url += "&https=1"
-            else:
-                torrent_url += "?https=1"
-        # 下载种子文件
-        _, content, _, _, error_msg = TorrentHelper().download_torrent(
-            url=torrent_url,
-            cookie=site_info.get("cookie") if use_cookie else None,
-            ua=site_info.get("ua") or settings.USER_AGENT,
-            referer=site_info.get("url"),
-            proxy=site_info.get("proxy"))
+        # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
+        candidate_urls = torrent_url if isinstance(torrent_url, list) else [torrent_url]
+        target_hash = str(seed.get("info_hash") or "").lower()
+        if not target_hash:
+            self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"),
+                                         "缺少目标 info_hash，无法校验取种内容",
+                                         domain=site_domain, seed=seed, site=site_info)
+            return False
+        content, error_msg, magnet_only = None, "", False
+        for index, candidate_url in enumerate(candidate_urls):
+            if index:
+                logger.info(f"{site_info.get('name')} 换下一条候选取种：{index + 1}/{len(candidate_urls)}")
+            # 强制使用Https
+            if self.__need_https_param(candidate_url):
+                candidate_url += ("&" if "?" in candidate_url else "?") + "https=1"
+            # 下载种子文件
+            _, candidate, _, _, msg = TorrentHelper().download_torrent(
+                url=candidate_url,
+                cookie=site_info.get("cookie") if use_cookie else None,
+                ua=site_info.get("ua") or settings.USER_AGENT,
+                referer=site_info.get("url"),
+                proxy=site_info.get("proxy"))
+            if isinstance(candidate, str):
+                # 宿主把磁力链接放在 content 位置返回，没有文件清单无法复用原种文件
+                magnet_only, error_msg = True, msg or error_msg
+                continue
+            if not candidate:
+                error_msg = msg or error_msg
+                continue
+            if self.__torrent_info_hash(candidate) != target_hash:
+                error_msg = "候选种子与目标 info_hash 不一致"
+                continue
+            content, torrent_url = candidate, candidate_url
+            break
         if not content:
-            # 下载失败
-            self.fail += 1
-            # 只有明确提示资源不存在才永久缓存，解析失败等瞬时问题下轮仍可重试
-            if self.__is_permanent_torrent_error(error_msg):
-                self.__append_seed_cache(self._permanent_error_caches, seed.get("info_hash"))
+            if magnet_only:
+                self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"),
+                                             "只返回磁力链接，无法匹配原种文件清单",
+                                             domain=site_domain, permanent=True,
+                                             seed=seed, site=site_info)
             else:
-                self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
-                self.cached += 1
-            logger.error(f"下载种子文件失败：{torrent_url}，原因：{error_msg or '未知'}")
+                self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"),
+                                             error_msg or "未返回取种内容", domain=site_domain,
+                                             seed=seed, site=site_info)
             return False
         # 添加下载，辅种任务默认暂停
         logger.info(f"添加下载任务：{torrent_url} ...")
-        download_id = self.__download(service=service,
-                                      content=content,
-                                      save_path=save_path,
-                                      save_category=save_category,
-                                      site_name=site_info.get("name"))
+        download_id, added = self.__download(service=service,
+                                             content=content,
+                                             save_path=save_path,
+                                             save_category=save_category,
+                                             site_name=site_info.get("name"))
         if not download_id:
-            # 下载失败
-            self.fail += 1
-            # 加入失败缓存
-            self.__append_seed_cache(self._error_caches, seed.get("info_hash"))
-            return False
-        else:
-            self.success += 1
-            if service.type == "qbittorrent":
-                if self._skipverify:
-                    if self._auto_start:
-                        logger.info(f"{download_id} 跳过校验，开启自动开始，注意观察种子的完整性")
-                        self.__add_recheck_torrents(service, download_id)
-                    else:
-                        # 跳过校验
-                        logger.info(f"{download_id} 跳过校验，请自行检查手动开始任务...")
-                else:
-                    # 开始校验种子
-                    downloader_obj.recheck_torrents(ids=[download_id])
-                    self.__add_recheck_torrents(service, download_id)
+            if not added:
+                self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"),
+                                             f"{service.name} 拒绝添加任务", domain=site_domain,
+                                             seed=seed, site=site_info)
             else:
+                self.fail += 1
+                # 任务已进入下载器只是未取到标识，交给下一轮的存在性检查兜底，不写缓存
+                logger.warning(f"{site_info.get('name')} 辅种任务已添加但未取到标识，本条不写入失败缓存")
+            return False
+        self.success += 1
+        site_stat = self._run_site_stats.setdefault(str(site_info.get("name") or "未知站点"),
+                                                    {"success": 0, "fail": 0})
+        site_stat["success"] = int(site_stat.get("success") or 0) + 1
+        self.__drop_failure_record(site_info.get("name"), seed.get("info_hash"))
+        # 成功后清掉失败记录，避免残留计数压缩后续重试次数
+        self._permanent_error_caches.pop(seed.get("info_hash"), None)
+        if seed.get("info_hash") in self._error_caches:
+            self._error_caches.remove(seed.get("info_hash"))
+        if service.type == "qbittorrent":
+            if self._skipverify:
+                if self._auto_start:
+                    logger.info(f"{download_id} 跳过校验，开启自动开始，注意观察种子的完整性")
+                    self.__add_recheck_torrents(service, download_id)
+                else:
+                    # 跳过校验
+                    logger.info(f"{download_id} 跳过校验，请自行检查手动开始任务...")
+            else:
+                # 开始校验种子
+                downloader_obj.recheck_torrents(ids=[download_id])
                 self.__add_recheck_torrents(service, download_id)
-            # 下载成功
-            logger.info(f"成功添加辅种下载，站点：{site_info.get('name')}，种子链接：{torrent_url}")
-            # 成功也加入缓存，有一些改了路径校验不通过的，手动删除后，下一次又会辅上
-            self.__append_seed_cache(self._success_caches, seed.get("info_hash"))
-            return True
-
-    @staticmethod
-    def __is_permanent_torrent_error(error_msg: Optional[str]) -> bool:
-        """
-        只有明确提示资源不存在才永久缓存；解析失败、流控、网络抖动都允许下一轮重试。
-        """
-        message = (error_msg or "").lower()
-        return any(marker in message for marker in ("404", "not found"))
+        else:
+            self.__add_recheck_torrents(service, download_id)
+        # 下载成功
+        logger.info(f"成功添加辅种下载，站点：{site_info.get('name')}，种子：{seed.get('info_hash')}")
+        # 成功也加入缓存，有一些改了路径校验不通过的，手动删除后，下一次又会辅上
+        self.__append_seed_cache(self._success_caches, seed.get("info_hash"))
+        return True
 
     def __add_recheck_torrents(self, service: ServiceInfo, download_id: str):
         # 追加校验任务
@@ -1268,6 +1831,45 @@ class IYUUAutoSeeddlovew(_PluginBase):
         if not self._recheck_torrents.get(service.name):
             self._recheck_torrents[service.name] = []
         self._recheck_torrents[service.name].append(download_id)
+
+    def __adopt_recheck_torrents(self, service: ServiceInfo, torrent: Any):
+        """
+        把此前已添加但未纳入校验轮询的辅种任务补回校验队列。
+        仅按辅种标签认领，不触碰用户自行暂停的普通任务。
+        """
+        try:
+            hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
+            if not hash_str:
+                return
+            if hash_str in (self._recheck_torrents.get(service.name) or []):
+                return
+            seed_labels = {label.strip() for label in (self._labelsafterseed or "").split(",") if label.strip()}
+            if not seed_labels:
+                return
+            if not seed_labels.intersection(self.__get_label(torrent=torrent, dl_type=service.type)):
+                return
+            if self.__is_seeding(torrent=torrent, dl_type=service.type):
+                return
+            logger.info(f"种子 {hash_str} 带辅种标签且未进入做种状态，补入校验队列 ...")
+            self.__add_recheck_torrents(service, hash_str)
+        except Exception as err:
+            logger.warning(f"补登校验队列失败：{err}")
+
+    @staticmethod
+    def __is_seeding(torrent: Any, dl_type: str):
+        """
+        判断种子是否已完成下载（含做种中与已暂停的做种），无需再补校验
+        """
+        try:
+            if dl_type == "qbittorrent":
+                return torrent.get("state") in ("uploading", "stalledUP", "pausedUP",
+                                                "stoppedUP", "queuedUP", "forcedUP")
+            # 校验中不视为已做种，避免校验完成后无人开始
+            return bool(torrent.percent_done == 1
+                        and not getattr(torrent.status, "checking", False))
+        except Exception as e:
+            logger.warning(f"判断种子做种状态失败：{e}")
+            return False
 
     @staticmethod
     def __get_hash(torrent: Any, dl_type: str):
@@ -1374,16 +1976,18 @@ class IYUUAutoSeeddlovew(_PluginBase):
         """
         return not re.search(r"[?&]sign=", url or "", flags=re.IGNORECASE)
 
-    def __get_download_url(self, seed: dict, site: dict, base_url: str) -> Tuple[Optional[str], bool]:
+    def __get_download_url(self, seed: dict, site: dict, base_url: str) -> Tuple[Optional[Any], bool]:
         """
         按 IYUU 返回的下载地址模板拼装种子下载链接
 
         取种方式由模板形态决定，不判断站点域名，站点更换域名时无需改代码。
 
-        :return: 下载链接与下载时是否需要携带站点 Cookie
+        :return: 下载链接（详情页取种时为候选列表）与下载时是否需要携带站点 Cookie
         """
         template = base_url or ""
+        self._enclosure_error = ""
         if not template:
+            self._enclosure_error = "未获取到站点的下载地址模板"
             logger.warning(f"未获取到站点 {site.get('name')} 的下载地址模板")
             return None, True
         # IYUU 声明的站点入口，API 类模板据此拼装，域名随 IYUU 站点列表更新
@@ -1401,6 +2005,8 @@ class IYUUAutoSeeddlovew(_PluginBase):
             替换已知占位符，返回链接与仍未填充的占位符
             """
             url = template.replace("id={}", "id={id}")
+            # 这类模板只要 id 即可取种，整段丢弃
+            url = url.replace("/{torrent_key}", "")
             if values.get("id"):
                 url = url.replace("{}", str(values.get("id")))
             for key in ("id", "uid", "passkey", "hash", "downHash", "rsskey"):
@@ -1409,9 +2015,9 @@ class IYUUAutoSeeddlovew(_PluginBase):
 
         def __page_torrent_url():
             """
-            从详情页面取种，需要站点 Cookie
+            从详情页面取种，返回候选列表，由调用方逐个校验 info_hash
             """
-            return self.__get_torrent_url_from_page(seed=seed, site=site), True
+            return self.__get_torrent_urls_from_page(seed=seed, site=site), True
 
         def __get_token_enclosure(tid: str, apikey: str, token: str, path: str):
             """
@@ -1419,6 +2025,7 @@ class IYUUAutoSeeddlovew(_PluginBase):
             """
             access_token = (apikey or "").strip() or (token or "").strip()
             if not access_token:
+                self._enclosure_error = "站点存取令牌未配置"
                 logger.error("站点存取令牌未配置")
                 return None
             url = f"{iyuu_api_base}/{path.lstrip('/').replace('{}', str(tid))}"
@@ -1431,11 +2038,13 @@ class IYUUAutoSeeddlovew(_PluginBase):
                 }
             ).post_res(url, json={})
             if not res:
+                self._enclosure_error = f"下载链接接口无响应：{url}"
                 logger.warning(f"站点获取签名下载链接失败：{tid}")
                 return None
             try:
                 return (res.json().get("data") or {}).get("url")
             except ValueError:
+                self._enclosure_error = f"下载链接接口响应非 JSON（HTTP {res.status_code}）"
                 logger.warning(f"站点获取签名下载链接失败，响应解析失败：{tid}")
                 return None
 
@@ -1444,12 +2053,14 @@ class IYUUAutoSeeddlovew(_PluginBase):
             对无占位符的 API 模板，用站点 apikey 换取种子下载链接
             """
             if not apikey:
+                self._enclosure_error = "站点的apikey未配置"
                 logger.error("站点的apikey未配置")
                 return None
             site_key = site.get("domain") or site.get("url") or ""
             known_base = self._api_bases.get(site_key)
             if known_base is None and site_key in self._api_bases:
                 # 本次任务内已确认该站点的 API 端点不可用，不再逐个种子重试
+                self._enclosure_error = "本次任务内该站点 API 端点已确认不可用"
                 return None
             # IYUU 的域名可能滞后于站点，失败时依次试 api 子域、注册域名与站点地址本身
             site_domain = self.__registered_domain(site.get("domain") or site.get("url") or "")
@@ -1468,17 +2079,20 @@ class IYUUAutoSeeddlovew(_PluginBase):
                                             'User-Agent': self.__api_user_agent(site)}
                                    ).post_res(f"{api_base}/{path.lstrip('/')}", params={'id': tid})
                 if not res:
+                    self._enclosure_error = f"下载链接接口无响应：{api_base}"
                     logger.warning(f"获取种子下载链接失败：{tid}（{api_base}）")
                     continue
                 try:
                     data = res.json().get("data")
                 except ValueError:
+                    self._enclosure_error = f"下载链接接口响应非 JSON（HTTP {res.status_code}）"
                     logger.warning(f"获取种子下载链接失败，响应解析失败：{tid}（{api_base}）")
                     continue
                 if data:
                     self._api_bases[site_key] = api_base
                     return data
             self._api_bases[site_key] = None
+            self._enclosure_error = self._enclosure_error or "站点接口未返回下载链接"
             return None
 
         try:
@@ -1531,14 +2145,16 @@ class IYUUAutoSeeddlovew(_PluginBase):
                 "passkey": site.get("passkey"),
             })
             if rest:
+                self._enclosure_error = "当前站点的下载模板不支持，URL 转换失败"
                 logger.warning(f"当前不支持该站点的辅助任务，Url转换失败：{seed}")
                 return None
             download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
             return urljoin(site.get('url') or "", download_url), True
         except Exception as e:
+            self._enclosure_error = f"URL 转换失败：{e}"
             logger.warning(
                 f"{site.get('name')} Url转换失败，{str(e)}：site_url={site.get('url')}，base_url={base_url}, seed={seed}")
-            return self.__get_torrent_url_from_page(seed=seed, site=site), True
+            return self.__get_torrent_urls_from_page(seed=seed, site=site), True
 
     @staticmethod
     def __registered_domain(url: Optional[str]) -> str:
@@ -1780,48 +2396,156 @@ class IYUUAutoSeeddlovew(_PluginBase):
                         return found
         return None
 
-    def __get_torrent_url_from_page(self, seed: dict, site: dict):
+    def __get_torrent_urls_from_page(self, seed: dict, site: dict) -> list:
         """
-        从详情页面获取下载链接
+        从详情页面获取候选种子链接
+
+        详情页地址优先用 IYUU 声明的模板，缺失时回退 details.php；候选按 xpath 顺序收集，
+        带 passkey/authkey/sign/torrent_pass 的链接排前面，由调用方逐个校验 info_hash。
         """
         if not site.get('url'):
+            self._enclosure_error = "站点未配置地址，无法从详情页取种"
             logger.warning(f"站点 {site.get('name')} 未获取站点地址，无法获取种子下载链接")
-            return None
+            return []
         try:
-            page_url = urljoin(f"{site.get('url').rstrip('/')}/",
-                               f"details.php?id={seed.get('torrent_id')}&hit=1")
+            page_url = self.__details_page_url(seed=seed, site=site)
             logger.info(f"正在获取种子下载链接：{page_url} ...")
             res = RequestUtils(
                 cookies=site.get("cookie"),
                 ua=site.get("ua") or settings.USER_AGENT,
                 proxies=settings.PROXY if site.get("proxy") else None
             ).get_res(url=page_url)
-            if res is not None and res.status_code in (200, 500):
-                if "charset=utf-8" in res.text or "charset=UTF-8" in res.text:
-                    res.encoding = "UTF-8"
-                else:
-                    res.encoding = res.apparent_encoding
-                if not res.text:
-                    logger.warning(f"获取种子下载链接失败，页面内容为空：{page_url}")
-                    return None
-                # 使用xpath从页面中获取下载链接
-                html = etree.HTML(res.text)
-                for xpath in self._torrent_xpaths:
-                    download_url = html.xpath(xpath)
-                    if download_url:
-                        download_url = download_url[0]
-                        logger.info(f"获取种子下载链接成功：{download_url}")
-                        if not download_url.startswith("http"):
-                            download_url = urljoin(f"{site.get('url').rstrip('/')}/", download_url.lstrip('/'))
-                        return download_url
-                logger.warning(f"获取种子下载链接失败，未找到下载链接：{page_url}")
-                return None
-            else:
+            if res is None or res.status_code not in (200, 500):
+                self._enclosure_error = f"详情页请求失败：{res.status_code if res else ''}"
                 logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
-                return None
+                return []
+            if "charset=utf-8" in res.text or "charset=UTF-8" in res.text:
+                res.encoding = "UTF-8"
+            else:
+                res.encoding = res.apparent_encoding
+            if not res.text:
+                self._enclosure_error = "详情页内容为空"
+                logger.warning(f"获取种子下载链接失败，页面内容为空：{page_url}")
+                return []
+            # 使用 xpath 从页面里收集候选下载链接
+            html = etree.HTML(res.text)
+            candidates = []
+            for xpath in self._torrent_xpaths:
+                for found in html.xpath(xpath):
+                    download_url = self.__absolute_url(found, site.get('url'))
+                    if download_url and download_url not in candidates \
+                            and self.__is_torrent_link(download_url, site.get('url')):
+                        candidates.append(download_url)
+            if not candidates:
+                self._enclosure_error = "详情页未找到下载链接"
+                logger.warning(f"获取种子下载链接失败，未找到下载链接：{page_url}")
+                return []
+            # 带站点凭证的链接更可能直接对应目标种子，排在前面后交由 info_hash 校验
+            candidates.sort(key=lambda item: 0 if self.__has_download_credential(item) else 1)
+            logger.info(f"获取种子下载链接成功，候选 {len(candidates)} 条")
+            return candidates[:self._page_candidate_limit]
         except Exception as e:
+            self._enclosure_error = f"详情页取种失败：{e}"
             logger.warning(f"获取种子下载链接失败：{str(e)}")
+            return []
+
+    def __details_page_url(self, seed: dict, site: dict) -> str:
+        """按 IYUU 详情页模板拼装详情页地址，模板缺失或残留占位符时回退默认形态。"""
+        template = ""
+        if self.iyuu_helper:
+            template = (self.iyuu_helper.get_site_pages(seed.get("sid")) or {}).get("details_page") or ""
+        template = template or "details.php?id={id}&hit=1"
+        torrent_id = str(seed.get("torrent_id"))
+        url = template.replace("id={}", "id={id}")
+        url = url.replace("{}", torrent_id).replace("{id}", torrent_id)
+        if "{" in url:
+            url = f"details.php?id={torrent_id}&hit=1"
+        return urljoin(site.get('url') or "", url)
+
+    @staticmethod
+    def __absolute_url(url: str, site_url: str) -> Optional[str]:
+        """把页面里的相对链接补成绝对地址，空值与非 http 协议返回 None。"""
+        url = str(url or "").strip()
+        if not url or url.lower().startswith(("javascript:", "#", "mailto:")):
             return None
+        if url.startswith("http"):
+            return url
+        return urljoin(site_url or "", url)
+
+    @staticmethod
+    def __is_torrent_link(url: str, site_url: str) -> bool:
+        """排除跨域链接与静态资源，其余交给 info_hash 校验。"""
+        host = urlparse(url).hostname or ""
+        site_host = urlparse(site_url or "").hostname or ""
+        if not host:
+            return False
+        if site_host and not (host == site_host or host.endswith(f".{site_host}")
+                              or site_host.endswith(f".{host}")):
+            return False
+        return not re.search(r"\.(?:css|js|png|jpe?g|gif|svg|ico|woff2?)$", urlparse(url).path.lower())
+
+    @staticmethod
+    def __has_download_credential(url: str) -> bool:
+        """判断链接是否带站点下载凭证。"""
+        return bool(re.search(r"[?&](?:passkey|authkey|sign|torrent_pass)=", url, flags=re.IGNORECASE))
+
+    @staticmethod
+    def __torrent_info_hash(content: bytes) -> str:
+        """
+        从种子文件内容计算 info_hash：只认顶层字典里键为 info 的值，
+        避免 announce/comment 等处出现的 "4:info" 造成误判。
+        """
+        try:
+            if content[:1] != b"d":
+                return ""
+            pos = 1
+            while pos < len(content):
+                if content[pos:pos + 1] == b"e":
+                    return ""
+                colon = content.index(b":", pos)
+                key_length = int(content[pos:colon])
+                key = content[colon + 1:colon + 1 + key_length]
+                value_start = colon + 1 + key_length
+                value_end = IYUUAutoSeeddlovew.__bencode_end(content, value_start)
+                if not value_end:
+                    return ""
+                if key == b"info":
+                    return hashlib.sha1(content[value_start:value_end]).hexdigest()
+                pos = value_end
+            return ""
+        except (ValueError, IndexError):
+            return ""
+
+    @staticmethod
+    def __bencode_end(content: bytes, pos: int) -> int:
+        """返回 pos 处 bencode 值结束后的偏移，无法解析时返回 0。"""
+        char = content[pos:pos + 1]
+        if char == b"i":
+            return content.index(b"e", pos) + 1
+        if char.isdigit():
+            colon = content.index(b":", pos)
+            return colon + 1 + int(content[pos:colon])
+        if char not in (b"l", b"d"):
+            return 0
+        depth, index = 0, pos
+        while index < len(content):
+            current = content[index:index + 1]
+            if current in (b"l", b"d"):
+                depth += 1
+                index += 1
+            elif current == b"e":
+                depth -= 1
+                index += 1
+                if depth == 0:
+                    return index
+            elif current == b"i":
+                index = content.index(b"e", index) + 1
+            elif current.isdigit():
+                colon = content.index(b":", index)
+                index = colon + 1 + int(content[index:colon])
+            else:
+                return 0
+        return 0
 
     def stop_service(self):
         """

@@ -79,6 +79,18 @@ class IyuuHelper(object):
             return None, None
         return site.get('base_url'), site.get('download_page')
 
+    def get_site_pages(self, sid) -> dict:
+        """
+        返回站点基础地址、种子下载页与详情页模板，详情页缺失时由调用方兜底
+
+        :param sid: IYUU 站点 ID
+        :return: base_url / download_page / details_page
+        """
+        site = self.__get_site(sid) or {}
+        return {"base_url": site.get("base_url"),
+                "download_page": site.get("download_page"),
+                "details_page": site.get("details_page")}
+
     def get_site_info(self, sid) -> Optional[dict]:
         """
         返回 IYUU 站点标识、昵称与站点地址，用于与 MoviePilot 站点匹配
