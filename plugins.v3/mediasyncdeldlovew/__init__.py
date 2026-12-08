@@ -27,7 +27,7 @@ class MediaSyncDeldlovew(_PluginBase):
     # 插件图标
     plugin_icon = "mediasyncdel.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "3.0.6"
+    plugin_version = "3.0.7"
     # 插件作者
     plugin_author = "dlovew"
     # 作者主页
@@ -115,6 +115,13 @@ class MediaSyncDeldlovew(_PluginBase):
                 "auth": "bear",
                 "summary": "重试删种失败的待处理种子",
             },
+            {
+                "path": "/clear_pending",
+                "endpoint": self.clear_pending,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "清空待处理种子列表",
+            },
         ]
 
     def delete_history(self, key: str) -> schemas.Response[None]:
@@ -134,25 +141,43 @@ class MediaSyncDeldlovew(_PluginBase):
         if not isinstance(pending, list) or not pending:
             return schemas.Response(success=True, message="没有待处理种子")
         remaining = []
+        cleared_cnt = 0
         for item in pending:
             torrent_hash = str(item.get('hash') or '')
             src = str(item.get('src') or '')
+            # 缺少定位信息的条目无法重试，直接移出列表
             if not torrent_hash or not src:
+                cleared_cnt += 1
                 continue
+            success_flag = False
             try:
                 _, success_flag, _ = self.handle_torrent(
                     type=item.get('type') or '',
                     src=src,
                     torrent_hash=torrent_hash)
-                if not success_flag:
-                    remaining.append(item)
             except Exception as err:
                 logger.warning(f"重试待处理种子 {torrent_hash} 失败：{str(err)}")
-                remaining.append(item)
+            if success_flag:
+                cleared_cnt += 1
+                continue
+            # 下载历史无记录时 handle_torrent 会判失败，但种子可能已被手动删除，
+            # 此时同样没有可处理的内容，不能一直挂在待处理列表里
+            if self.__torrent_exists(downloader=self._default_downloader,
+                                     torrent_hash=torrent_hash) is False:
+                logger.info(f"待处理种子 {torrent_hash} 已不在下载器中，移出待处理列表")
+                cleared_cnt += 1
+                continue
+            remaining.append(item)
+        remaining = self.__dedupe_pending(remaining)
         self.save_data('pending_torrents', remaining)
         return schemas.Response(
             success=True,
-            message=f"已重试 {len(pending)} 条，剩余 {len(remaining)} 条")
+            message=f"已重试 {len(pending)} 条，清理 {cleared_cnt} 条，剩余 {len(remaining)} 条")
+
+    def clear_pending(self) -> schemas.Response[None]:
+        """清空待处理种子列表，用于种子已在下载器手动处理完成的场景。"""
+        self.save_data('pending_torrents', [])
+        return schemas.Response(success=True, message="待处理种子已清空")
 
     def get_service(self) -> List[Dict[str, Any]]:
         """
@@ -480,7 +505,7 @@ class MediaSyncDeldlovew(_PluginBase):
                      'text': f'待处理种子（{len(pending)}）'},
                     {'component': 'VCardText',
                      'props': {'class': 'text-caption'},
-                     'text': '整理记录已清理；这些种子的删除未完成，可重试或到下载器手动处理。'},
+                     'text': '整理记录已清理；重试会自动跳过下载器中已不存在的种子，也可到下载器手动处理后清除记录。'},
                     *[{'component': 'div',
                        'props': {'class': 'text-caption'},
                        'text': line} for line in pending_lines],
@@ -490,6 +515,15 @@ class MediaSyncDeldlovew(_PluginBase):
                         'text': '重试未完成种子',
                         'events': {'click': {
                             'api': f'plugin/{self.__class__.__name__}/retry_pending',
+                            'method': 'get',
+                            'params': {},
+                        }},
+                    }, {
+                        'component': 'VBtn',
+                        'props': {'color': 'secondary', 'variant': 'text', 'size': 'small'},
+                        'text': '清除待处理记录',
+                        'events': {'click': {
+                            'api': f'plugin/{self.__class__.__name__}/clear_pending',
                             'method': 'get',
                             'params': {},
                         }},
@@ -974,7 +1008,7 @@ class MediaSyncDeldlovew(_PluginBase):
             pending = self.get_data('pending_torrents') or []
             if not isinstance(pending, list):
                 pending = []
-            pending.extend(pending_items)
+            pending = self.__dedupe_pending(pending + pending_items)
             self.save_data('pending_torrents', pending[-200:])
 
         logger.info(
@@ -1147,6 +1181,54 @@ class MediaSyncDeldlovew(_PluginBase):
 
         return msg, transfer_history
 
+    def __torrent_exists(self, downloader: Optional[str], torrent_hash: str) -> Optional[bool]:
+        """查询种子是否仍在下载器中：True 存在 / False 已不存在 / None 无法确认。"""
+        if not torrent_hash:
+            return False
+        try:
+            services = self._downloader_helper.get_services()
+        except Exception as e:
+            logger.debug(f"获取下载器服务失败，无法确认种子 {torrent_hash} 是否存在：{e}")
+            return None
+        if not services:
+            return None
+        if downloader and downloader in services:
+            targets = [services[downloader]]
+        else:
+            targets = list(services.values())
+        queried = False
+        for service in targets:
+            instance = getattr(service, "instance", None)
+            if not instance:
+                continue
+            try:
+                torrents, error = instance.get_torrents(ids=[torrent_hash])
+            except Exception as e:
+                logger.debug(f"下载器查询种子 {torrent_hash} 失败：{e}")
+                continue
+            if error:
+                logger.debug(f"下载器查询种子 {torrent_hash} 返回错误：{error}")
+                continue
+            queried = True
+            if torrents:
+                return True
+        return False if queried else None
+
+    @staticmethod
+    def __dedupe_pending(items: list) -> list:
+        """按 hash + 源文件去重，避免同一条失败记录反复堆叠。"""
+        seen = set()
+        result = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            key = (str(item.get('hash') or ''), str(item.get('src') or ''))
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(item)
+        return result
+
     def handle_torrent(self, type: str, src: str, torrent_hash: str):
         """
         判断种子是否局部删除
@@ -1169,6 +1251,13 @@ class MediaSyncDeldlovew(_PluginBase):
             # 根据种子hash查询所有下载器文件记录
             download_files = self._downloadhis.get_files_by_hash(download_hash=torrent_hash)
             if not download_files:
+                # 下载历史里没有文件记录：要么下载历史从未同步，要么种子早已被手动删除。
+                # 后者没有可处理的内容，不能一直挂在待处理列表里。
+                if self.__torrent_exists(downloader=download,
+                                         torrent_hash=torrent_hash) is False:
+                    logger.warning(
+                        f"种子任务 {torrent_hash} 无下载文件记录且下载器中已不存在，视为删除完成")
+                    return False, True, []
                 logger.error(
                     f"未查询到种子任务 {torrent_hash} 存在文件记录，未执行下载器文件同步或该种子已被删除")
                 return False, False, 0
