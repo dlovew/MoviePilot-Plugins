@@ -4,11 +4,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
 import re
+import time
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.schemas import ServiceInfo
-from app.schemas.types import EventType
+from app.schemas.types import EventType, MessageType
 from app.sdk.config import settings
 from app.sdk.events import eventmanager, Event
 from app.sdk.logging import logger
@@ -22,12 +23,13 @@ class QbTorrentFixerdlovew(_PluginBase):
     # 插件描述
     plugin_desc = (
         "定时扫描 qBittorrent 中因 MoviePilot 拆包只下载合集最后一集"
-        "而处于混合状态的种子，将其全部文件优先级恢复为正常。"
+        "而处于混合状态的种子：只有在确认被取消的文件在磁盘上已有完整数据（校验通过）时"
+        "才恢复文件优先级，否则保持种子暂停，避免把已入库的其它集重复下载一遍。"
     )
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "3.0.3"
+    plugin_version = "3.1.1"
     # 作者信息
     plugin_author = "dlovew"
     author_url = "https://github.com/dlovew"
@@ -52,9 +54,18 @@ class QbTorrentFixerdlovew(_PluginBase):
     _notify_only = False
     _notify = True
     _onlyonce = False
+    # 修复前先强制校验，确认被取消的文件在磁盘上是否已有完整数据
+    _recheck_first = True
+    # 校验后仍缺少数据时保持暂停，不启动种子，防止重复下载
+    _keep_paused = True
+    # 等待校验完成的最长时间（秒）
+    _recheck_timeout = 90
     # 运行日志
     _message = "插件尚未初始化"
     _last_log: List[str] = []
+    # 已确认缺少数据、等待人工处理的种子（避免每次扫描重复校验/重复通知）
+    # 结构: {"下载器::hash": {"mixed": 被取消文件数, "status": 状态, "note": 说明}}
+    _pending: Dict[str, Dict[str, Any]] = {}
     # 已处理的种子（展示在「数据」页）
     # 元素: {"name":..., "downloader":..., "mixed":被取消文件数, "total":文件总数, "fixed":是否已修复}
     _processed: List[Dict[str, Any]] = []
@@ -71,10 +82,15 @@ class QbTorrentFixerdlovew(_PluginBase):
         self._notify_only = config.get("notify_only") or False
         self._notify = config.get("notify", True)
         self._onlyonce = config.get("onlyonce") or False
+        self._recheck_first = bool(config.get("recheck_first", True))
+        self._keep_paused = bool(config.get("keep_paused", True))
         self._message = "插件已初始化，尚未运行过扫描。"
         self._last_log = []
         # 已处理历史从插件数据恢复，避免重启/重载后「数据」页丢失
         self._processed = self.get_data('processed') or []
+        # 待处理种子的记忆，避免每次扫描对同一批缺失数据的种子反复校验
+        pending = self.get_data('pending')
+        self._pending = pending if isinstance(pending, dict) else {}
 
         # 「立即运行一次」：独立于「启用插件」，开关打开并保存后延迟 3 秒触发一次扫描，随后复位开关
         if self._onlyonce:
@@ -96,6 +112,8 @@ class QbTorrentFixerdlovew(_PluginBase):
                 "notify_only": self._notify_only,
                 "notify": self._notify,
                 "onlyonce": False,
+                "recheck_first": self._recheck_first,
+                "keep_paused": self._keep_paused,
             })
             if self._scheduler.get_jobs():
                 self._scheduler.print_jobs()
@@ -232,6 +250,37 @@ class QbTorrentFixerdlovew(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "recheck_first",
+                                            "label": "修复前先强制校验（识别磁盘上已有数据，避免误判为缺失）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "keep_paused",
+                                            "label": "校验后仍缺数据则保持暂停（不启动种子，防止重复下载）",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -327,8 +376,12 @@ class QbTorrentFixerdlovew(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": "本插件会扫描选定的 qBittorrent 下载器（留空则为全部已启用的 qB），"
-                                                    "将处于「混合」状态（部分文件未选中）的种子全部文件"
-                                                    "优先级恢复为正常，从而把状态由混合改回正常。"
+                                                    "找出处于「混合」状态（部分文件被取消）的种子。"
+                                                    "修改文件优先级本身不会触发校验：qBittorrent 会把这些文件当作"
+                                                    "「磁盘上没有数据」而重新下载。因此插件会先暂停种子并强制校验，"
+                                                    "只有校验确认磁盘上已有完整数据时才恢复为正常状态（此时只做种、不下载）；"
+                                                    "若校验后仍然缺数据，则默认保持暂停并通知，绝不会让种子开始重复下载。"
+                                                    "关闭「强制校验」将回到旧行为（直接恢复全部文件，会重新下载）。"
                                                     "「立即运行一次」独立于「启用插件」，未启用插件时也可手动执行；"
                                                     "「启用插件」仅控制定时任务是否注册。",
                                         },
@@ -348,6 +401,8 @@ class QbTorrentFixerdlovew(_PluginBase):
             "notify_only": False,
             "notify": True,
             "onlyonce": False,
+            "recheck_first": True,
+            "keep_paused": True,
         }
 
     def get_page(self) -> List[dict]:
@@ -363,7 +418,7 @@ class QbTorrentFixerdlovew(_PluginBase):
         processed = sorted(self._processed, key=lambda x: str(x.get("time") or ""), reverse=True)
         rows = []
         for item in processed:
-            status = "已修复" if item.get("fixed") else "仅通知"
+            status = item.get("status") or ("已修复" if item.get("fixed") else "仅通知")
             rows.append({
                 "component": "tr",
                 "content": [
@@ -371,6 +426,7 @@ class QbTorrentFixerdlovew(_PluginBase):
                     {"component": "td", "text": item.get("name")},
                     {"component": "td", "text": item.get("downloader")},
                     {"component": "td", "text": status},
+                    {"component": "td", "text": item.get("note") or "-"},
                     {"component": "td", "text": f"{item.get('mixed')}/{item.get('total')}"},
                 ],
             })
@@ -395,6 +451,7 @@ class QbTorrentFixerdlovew(_PluginBase):
                                                     {"component": "th", "text": "种子名称"},
                                                     {"component": "th", "text": "下载器"},
                                                     {"component": "th", "text": "状态"},
+                                                    {"component": "th", "text": "说明"},
                                                     {"component": "th", "text": "被取消文件"},
                                                 ],
                                             }
@@ -469,6 +526,159 @@ class QbTorrentFixerdlovew(_PluginBase):
         except (TypeError, ValueError):
             return 1
 
+    @classmethod
+    def __get_file_progress(cls, file_item) -> float:
+        """
+        获取文件完成进度（0~1），qBittorrent 按文件报告已拥有的数据比例
+        """
+        try:
+            value = float(cls.__get_file_field(file_item, "progress", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        return min(max(value, 0.0), 1.0)
+
+    @classmethod
+    def __get_file_size(cls, file_item) -> int:
+        """
+        获取文件大小（字节）
+        """
+        try:
+            return max(int(cls.__get_file_field(file_item, "size", 0) or 0), 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def __format_size(size: int) -> str:
+        """
+        将字节数格式化为可读文本
+        """
+        value = float(size or 0)
+        for unit in ("B", "KB", "MB", "GB"):
+            if value < 1024:
+                return f"{value:.2f}{unit}"
+            value /= 1024
+        return f"{value:.2f}TB"
+
+    @staticmethod
+    def __is_paused_state(state: Any) -> bool:
+        """
+        判断种子是否处于暂停/停止状态（qB 4.x 为 pausedXX，qB 5.x 为 stoppedXX）
+        """
+        value = str(state or "").strip().lower()
+        return value.startswith("paused") or value.startswith("stopped")
+
+    def __wait_recheck(self, downloader, torrent_hash: str) -> Optional[Any]:
+        """
+        等待强制校验结束，返回校验完成后的种子信息；超时返回 None
+        校验期间任何非 checking 状态都视为已结束（暂停中的种子校验后会回到 paused/stopped）
+        """
+        deadline = time.monotonic() + max(self._recheck_timeout, 0)
+        while True:
+            torrents, error = downloader.get_torrents(ids=[torrent_hash])
+            if not error and torrents:
+                state = str(torrents[0].get("state") or "").strip().lower()
+                if not state.startswith("checking"):
+                    return torrents[0]
+            if time.monotonic() >= deadline:
+                logger.warning(f"种子 {torrent_hash} 校验超时（{self._recheck_timeout}s），保持暂停")
+                return None
+            time.sleep(2)
+
+    def __fix_mixed(self, downloader, torrent, torrent_hash: str, files,
+                    all_ids: List[int], recheck: bool = True) -> Tuple[bool, str, str]:
+        """
+        安全修复单个混合种子，返回（是否已修复，状态，说明）
+
+        关键点：qBittorrent 修改文件优先级不会自动校验磁盘数据，被重新选中的文件若没有完整数据，
+        libtorrent 会直接当作缺失从头下载。因此这里先暂停并强制校验，确认数据完整才恢复正常，
+        避免把已经入库的其它集重复下载一遍。
+
+        :param recheck: 是否发起强制校验；False 表示上一轮已发起过校验，本轮只读取校验结果
+        """
+        # 1. 被取消的文件在磁盘上已有完整数据：直接恢复优先级不会产生任何下载
+        missing = [
+            item for item in files
+            if self.__get_file_priority(item) == 0 and self.__get_file_progress(item) < 0.999
+        ]
+
+        if not recheck:
+            # 上一轮校验超时，这里只等校验结果，不重复哈希同一批文件
+            state = str(torrent.get("state") or "").strip().lower()
+            if state.startswith("checking"):
+                return False, "校验中", "强制校验仍在进行，下次扫描继续判断"
+            if not missing:
+                if downloader.set_files(torrent_hash=torrent_hash, file_ids=all_ids, priority=1):
+                    downloader.start_torrents(ids=[torrent_hash])
+                    return True, "已修复", "校验确认磁盘数据完整，未产生下载"
+                return False, "修复失败", "文件优先级设置失败"
+            need_bytes = sum(
+                max(int(self.__get_file_size(item) * (1 - self.__get_file_progress(item))), 0)
+                for item in missing
+            )
+            if self._keep_paused:
+                return False, "待下载", f"校验后仍缺少 {self.__format_size(need_bytes)} 数据，已保持暂停防止重复下载"
+            downloader.start_torrents(ids=[torrent_hash])
+            return False, "已跳过", f"校验后仍缺少 {self.__format_size(need_bytes)} 数据，已跳过以免重复下载"
+
+        if not missing:
+            if downloader.set_files(torrent_hash=torrent_hash, file_ids=all_ids, priority=1):
+                return True, "已修复", "被取消的文件在磁盘上已有完整数据，未产生下载"
+            return False, "修复失败", "文件优先级设置失败"
+
+        if not self._recheck_first:
+            # 回退为旧行为：直接恢复优先级，缺失文件会被重新下载
+            if downloader.set_files(torrent_hash=torrent_hash, file_ids=all_ids, priority=1):
+                return True, "已修复", "未校验，已直接恢复全部文件（可能触发下载）"
+            return False, "修复失败", "文件优先级设置失败"
+
+        was_running = not self.__is_paused_state(torrent.get("state"))
+
+        # 2. 先暂停：避免恢复优先级或校验结束后立即开始下载
+        if was_running and not downloader.stop_torrents(ids=[torrent_hash]):
+            return False, "修复失败", "暂停种子失败，已放弃本次修复以免触发重复下载"
+
+        # 3. 强制校验：让 qBittorrent 用磁盘上的实际数据核对，而不是直接判定为缺失
+        if not downloader.recheck_torrents(ids=[torrent_hash]):
+            if was_running and not self._keep_paused:
+                downloader.start_torrents(ids=[torrent_hash])
+            return False, "修复失败", "强制校验请求失败，未修改文件优先级"
+
+        torrent_after = self.__wait_recheck(downloader, torrent_hash)
+        files_after = downloader.get_files(torrent_hash) or files
+
+        # 校验后重新统计仍被取消的文件还需要多少数据
+        need_bytes = 0
+        for item in files_after:
+            if self.__get_file_priority(item) != 0:
+                continue
+            size = self.__get_file_size(item)
+            need_bytes += max(int(size * (1 - self.__get_file_progress(item))), 0)
+
+        if torrent_after is None:
+            # 校验没在限定时间内结束，无法判断数据是否完整，保持暂停即可（不会下载）
+            return False, "校验中", "强制校验未在限定时间内完成，种子已暂停"
+
+        if need_bytes <= 0:
+            # 校验确认磁盘数据完整，恢复正常后只会做种，不会下载
+            if downloader.set_files(torrent_hash=torrent_hash, file_ids=all_ids, priority=1):
+                if was_running:
+                    downloader.start_torrents(ids=[torrent_hash])
+                return True, "已修复", "校验确认磁盘数据完整，未产生下载"
+            if was_running and not self._keep_paused:
+                downloader.start_torrents(ids=[torrent_hash])
+            return False, "修复失败", "校验通过但文件优先级设置失败"
+
+        size_text = self.__format_size(need_bytes)
+        if self._keep_paused:
+            # 保持原文件选择不变（不选中缺失文件），并保持暂停，绝不触发下载
+            return False, "待下载", (
+                f"校验后仍缺少 {size_text} 数据，已保持暂停防止重复下载"
+                "（手动启动会重新下载缺失文件）"
+            )
+        if was_running:
+            downloader.start_torrents(ids=[torrent_hash])
+        return False, "已跳过", f"校验后仍缺少 {size_text} 数据，已跳过以免重复下载"
+
     @staticmethod
     def __get_torrent_domains(torrent) -> set:
         """
@@ -529,6 +739,11 @@ class QbTorrentFixerdlovew(_PluginBase):
             total_checked = 0
             # 本次扫描发现的混合种子（用于「数据」页展示与通知推送）
             mixed_torrents: List[Dict[str, Any]] = []
+            # 需要推送通知的种子（已确认待处理的种子不重复推送，避免每小时刷屏）
+            notify_torrents: List[Dict[str, Any]] = []
+            # 本轮仍然混合的种子，用于清理已消失/不再混合的待处理记忆
+            seen_mixed_keys = set()
+            pending_before = dict(self._pending)
 
             logs.append(f"[信息] 发现 {len(service_infos)} 个可用 qBittorrent 下载器，"
                         f"标签过滤={self._only_tag or '无'}，站点过滤={self._only_tracker or '无'}")
@@ -612,8 +827,21 @@ class QbTorrentFixerdlovew(_PluginBase):
                         # 全部文件都在下载，属于正常状态
                         continue
 
+                    if len(mixed_ids) == len(files):
+                        # 所有文件都报告为未选中：更可能是下载器没返回文件优先级（各版本 qB 有差异），
+                        # 按混合处理会误暂停正常种子，直接跳过更安全
+                        logs.append(f"[跳过] {t_name} 全部文件均报告为未选中，"
+                                    f"疑似读取不到文件优先级，已跳过以免误处理。")
+                        logger.warning(f"种子 {t_name} 全部文件报告为未选中，疑似取不到文件优先级，已跳过")
+                        continue
+
                     total_skipped += 1
-                    line = f"[{name}] {t_name}（{len(mixed_ids)}/{len(files)} 个文件被取消）"
+                    mixed_size = sum(
+                        self.__get_file_size(f) for f in files
+                        if self.__get_file_priority(f) == 0
+                    )
+                    line = (f"[{name}] {t_name}（{len(mixed_ids)}/{len(files)} 个文件被取消，"
+                            f"共 {self.__format_size(mixed_size)}）")
                     logs.append(f"[发现] {line}")
                     logger.info(f"发现混合状态种子：{line}")
 
@@ -623,37 +851,81 @@ class QbTorrentFixerdlovew(_PluginBase):
                         "mixed": len(mixed_ids),
                         "total": len(files),
                         "fixed": False,
+                        "status": "仅通知",
+                        "note": "",
                         "time": datetime.now(tz=pytz.timezone(settings.TZ)).strftime("%Y-%m-%d %H:%M:%S"),
                     }
+
+                    pending_key = f"{name}::{t_hash}"
+                    seen_mixed_keys.add(pending_key)
 
                     if self._notify_only:
                         logs.append(f"[仅通知] {t_name} 未修改（仅通知不处理）。")
                         mixed_torrents.append(record)
+                        notify_torrents.append(record)
                         continue
 
-                    try:
-                        # 将全部文件优先级恢复为 1（正常），即把混合状态改为正常
-                        # set_files 返回 bool，不抛异常
-                        if downloader.set_files(torrent_hash=t_hash, file_ids=all_ids, priority=1):
-                            total_fixed += 1
-                            record["fixed"] = True
-                            logs.append(f"[已修复] {t_name}")
-                            logger.info(f"已修复种子：{t_name}")
-                        else:
-                            logs.append(f"[错误] 修复种子 {t_name} 失败，下载器返回失败")
-                            logger.error(f"修复种子 {t_name} 失败，下载器返回失败")
-                    except Exception as e:  # noqa: BLE001
-                        logs.append(f"[错误] 修复种子 {t_name} 失败：{str(e)}")
-                        logger.error(f"修复种子 {t_name} 失败：{str(e)}")
-                    mixed_torrents.append(record)
+                    # 已确认缺少数据并暂停过的种子，不重复校验，避免每轮扫描反复哈希大文件
+                    pending_item = self._pending.get(pending_key)
+                    if not isinstance(pending_item, dict):
+                        pending_item = {}
+                    need_recheck = True
+                    if pending_item.get("mixed") == len(mixed_ids):
+                        if pending_item.get("status") != "校验中":
+                            record["status"] = pending_item.get("status") or "待下载"
+                            record["note"] = pending_item.get("note") or ""
+                            logs.append(f"[跳过] {t_name} 已确认「{record['note']}」，未重复校验。")
+                            mixed_torrents.append(record)
+                            continue
+                        # 上一轮校验超时：等校验结束后只按文件进度判断，不再重复发起校验
+                        need_recheck = False
 
+                    try:
+                        fixed, status, note = self.__fix_mixed(
+                            downloader, torrent, t_hash, files, all_ids, recheck=need_recheck
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        fixed, status, note = False, "修复失败", f"处理异常：{str(e)}"
+
+                    record["fixed"] = fixed
+                    record["status"] = status
+                    record["note"] = note
+                    if fixed:
+                        total_fixed += 1
+                        logs.append(f"[已修复] {t_name}（{note}）")
+                        logger.info(f"已修复种子：{t_name}（{note}）")
+                    else:
+                        logs.append(f"[跳过] {t_name}：{note}")
+                        logger.warning(f"未修复种子 {t_name}：{note}")
+                        # 记录待处理状态，下一轮扫描直接跳过，不再暂停/校验同一颗种子
+                        if status in ("待下载", "已跳过", "校验中"):
+                            self._pending[pending_key] = {
+                                "mixed": len(mixed_ids),
+                                "status": status,
+                                "note": note,
+                            }
+                    mixed_torrents.append(record)
+                    notify_torrents.append(record)
+
+            waiting_count = sum(1 for t in mixed_torrents if t.get("status") in ("待下载", "校验中"))
             summary = (f"[完成] 扫描 {len(service_infos)} 个下载器，"
                        f"过滤后检查 {total_checked} 个种子，"
                        f"发现 {total_skipped} 个混合种子，"
-                       f"{'仅通知不处理' if self._notify_only else f'已修复 {total_fixed} 个'}。")
+                       f"{'仅通知不处理' if self._notify_only else f'已修复 {total_fixed} 个'}"
+                       + (f"，待处理 {waiting_count} 个（缺数据，已保持暂停）" if waiting_count else "")
+                       + "。")
             logs.append(summary)
             self._last_log = logs
             self._message = summary
+
+            # 清理不再混合或已消失的待处理记忆，剩余项持久化
+            if self._pending:
+                self._pending = {
+                    key: value for key, value in self._pending.items()
+                    if key in seen_mixed_keys
+                }
+            if self._pending or pending_before:
+                self.save_data('pending', dict(self._pending))
             # 与历史合并去重后持久化，避免插件重启/重载后「数据」页丢失
             if mixed_torrents:
                 history: List[Dict[str, Any]] = self.get_data('processed') or []
@@ -672,17 +944,23 @@ class QbTorrentFixerdlovew(_PluginBase):
                 self._processed = self.get_data('processed') or []
             logger.info(summary)
 
-            if self._notify and mixed_torrents:
-                fixed_count = sum(1 for t in mixed_torrents if t.get("fixed"))
+            if self._notify and notify_torrents:
+                fixed_count = sum(1 for t in notify_torrents if t.get("fixed"))
                 notify_lines = [
-                    f"共处理 {len(mixed_torrents)} 个混合种子"
+                    f"共处理 {len(notify_torrents)} 个混合种子"
                     + (f"（已修复 {fixed_count} 个）" if not self._notify_only else "（仅通知）") + "："
                 ]
-                for t in mixed_torrents:
-                    status = "已修复" if t.get("fixed") else "未处理"
-                    notify_lines.append(f"· {t.get('name')}（{status} | "
-                                        f"{t.get('mixed')}/{t.get('total')} 文件被取消）")
+                for t in notify_torrents:
+                    status = t.get("status") or ("已修复" if t.get("fixed") else "未处理")
+                    line_text = (f"· {t.get('name')}（{status} | "
+                                 f"{t.get('mixed')}/{t.get('total')} 文件被取消）")
+                    if t.get("note"):
+                        line_text += f"\n   {t.get('note')}"
+                    notify_lines.append(line_text)
                 self.post_message(
+                    # 不传 mtype 时宿主按「无类型」处理，只会走管理员个人通知目标（通常只有 AppPush 一个渠道），
+                    # 其它已启用的通知渠道会被静默过滤掉；插件消息统一声明为「插件」场景。
+                    mtype=MessageType.Plugin,
                     title="qBittorrent 混合种子修复",
                     text="\n".join(notify_lines),
                 )
