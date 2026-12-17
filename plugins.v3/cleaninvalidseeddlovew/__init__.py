@@ -25,7 +25,7 @@ class CleanInvalidSeeddlovew(_PluginBase):
     # 插件图标
     plugin_icon = "clean_a.png"
     # 插件版本
-    plugin_version = "3.0.3"
+    plugin_version = "3.0.4"
     # 插件作者
     plugin_author = "dlovew"
     # 作者主页
@@ -399,9 +399,21 @@ class CleanInvalidSeeddlovew(_PluginBase):
 
         return []
 
-    def get_all_torrents(self, service):
+    def get_all_torrents(self, service, collect_sections: Optional[List[str]] = None):
         downloader_name = service.name
         downloader_obj = service.instance
+
+        def _notify_or_collect(text: str, collect_text: Optional[str] = None, title: str = "❌ 【清理无效做种】"):
+            if not self._notify:
+                return
+            if collect_sections is not None:
+                collect_sections.append(collect_text or text)
+            else:
+                self.post_message(
+                    mtype=MessageType.SiteMessage,
+                    title=title,
+                    text=text,
+                )
 
         try:
             logger.debug(f"开始获取下载器 {downloader_name} 的种子列表...")
@@ -409,32 +421,27 @@ class CleanInvalidSeeddlovew(_PluginBase):
             logger.debug(f"下载器 {downloader_name} get_torrents 返回: torrents数量={len(all_torrents) if all_torrents else 0}, error={error}")
         except Exception as e:
             logger.error(f"调用下载器 {downloader_name} get_torrents 方法时出错: {e}")
-            if self._notify:
-                self.post_message(
-                    mtype=MessageType.SiteMessage,
-                    title=f"❌ 【清理无效做种】",
-                    text=f"获取下载器 {downloader_name} 种子失败，请检查下载器配置",
-                )
+            _notify_or_collect(
+                f"获取下载器 {downloader_name} 种子失败，请检查下载器配置",
+                f"❌ 下载器：{downloader_name}\n获取种子失败，请检查下载器配置",
+            )
             return []
 
         if error:
             logger.error(f"获取下载器:{downloader_name}种子失败: {error}")
-            if self._notify:
-                self.post_message(
-                    mtype=MessageType.SiteMessage,
-                    title=f"❌ 【清理无效做种】",
-                    text=f"获取下载器 {downloader_name} 种子失败，请检查下载器配置",
-                )
+            _notify_or_collect(
+                f"获取下载器 {downloader_name} 种子失败，请检查下载器配置",
+                f"❌ 下载器：{downloader_name}\n获取种子失败，请检查下载器配置",
+            )
             return []
 
         if not all_torrents:
             logger.warning(f"下载器:{downloader_name} 中没有种子")
-            if self._notify:
-                self.post_message(
-                    mtype=MessageType.SiteMessage,
-                    title=f"ℹ️ 【清理无效做种】",
-                    text=f"下载器 {downloader_name} 中没有种子",
-                )
+            _notify_or_collect(
+                f"下载器 {downloader_name} 中没有种子",
+                f"ℹ️ 下载器：{downloader_name}\n中没有种子",
+                title="ℹ️ 【清理无效做种】",
+            )
             return []
 
         logger.debug(f"成功获取下载器 {downloader_name} 的 {len(all_torrents)} 个种子")
@@ -842,7 +849,13 @@ class CleanInvalidSeeddlovew(_PluginBase):
             return False
 
     def clean_invalid_seed(self):
-        for service in self.service_info.values():
+        # 所有下载器、所有分组的结果合并为一条推送
+        notify_sections: List[str] = []
+        services = self.service_info
+        if not services:
+            logger.warning("未获取到可用的下载器，跳过本次清理")
+            return
+        for service in services.values():
             downloader_name = service.name
             downloader_obj = service.instance
             downloader_type = self.get_downloader_type(service)
@@ -852,7 +865,7 @@ class CleanInvalidSeeddlovew(_PluginBase):
                 continue
             logger.info(f"开始清理 {downloader_name} ({downloader_type}) 无效做种...")
             logger.info(f"正在获取 {downloader_name} 的种子列表...")
-            all_torrents = self.get_all_torrents(service)
+            all_torrents = self.get_all_torrents(service, collect_sections=notify_sections)
             logger.info(f"获取到 {len(all_torrents)} 个种子，开始分析...")
             temp_invalid_torrents = []
             # tracker未工作，但暂时不能判定为失效做种，需人工判断
@@ -1043,6 +1056,9 @@ class CleanInvalidSeeddlovew(_PluginBase):
             else:
                 tracker_not_working_msg = f"✅ 所有 tracker 工作正常\n"
 
+            deleted_msg = ""
+            exclude_categories_msg = ""
+            exclude_labels_msg = ""
             if (self._label_only or self._delete_invalid_torrents
                     or self._stop_invalid_torrents):
                 if self._label_only:
@@ -1131,64 +1147,57 @@ class CleanInvalidSeeddlovew(_PluginBase):
                     logger.info(exclude_categories_msg)
                 if len(exclude_labels) != 0:
                     logger.info(exclude_labels_msg)
-            # 通知
+            # 收集通知内容，不再逐组推送
             if self._notify:
-                invalid_msg = invalid_msg.replace("_", "\\_")
-                self.post_message(
-                    mtype=MessageType.SiteMessage,
-                    title=f"🧹 【清理无效做种】",
-                    text=invalid_msg,
-                )
+                sections = []
+                if len(services) > 1:
+                    sections.append(f"📡 下载器：{downloader_name}")
+                sections.append(invalid_msg.rstrip("\n"))
                 if self._notify_all:
-                    tracker_not_working_msg = tracker_not_working_msg.replace("_", "\\_")
-                    self.post_message(
-                        mtype=MessageType.SiteMessage,
-                        title=f"📊 【清理无效做种 - 详细信息】",
-                        text=tracker_not_working_msg,
-                    )
+                    sections.append(tracker_not_working_msg.rstrip("\n"))
                 if (self._label_only or self._delete_invalid_torrents
                         or self._stop_invalid_torrents):
-                    deleted_msg = deleted_msg.replace("_", "\\_")
-                    result_title = (
-                        "🏷️ 【清理无效做种 - 标记结果】" if self._label_only
-                        else "⏸️ 【清理无效做种 - 停止结果】" if self._stop_invalid_torrents
-                        else "🗑️ 【清理无效做种 - 删除结果】"
-                    )
-                    self.post_message(
-                        mtype=MessageType.SiteMessage,
-                        title=result_title,
-                        text=deleted_msg,
-                    )
+                    if deleted_msg:
+                        sections.append(deleted_msg.rstrip("\n"))
                     if self._notify_all:
-                        exclude_categories_msg = exclude_categories_msg.replace("_", "\\_")
-                        self.post_message(
-                            mtype=MessageType.SiteMessage,
-                            title=f"🏷️ 【清理无效做种 - 分类过滤】",
-                            text=exclude_categories_msg,
-                        )
-                        exclude_labels_msg = exclude_labels_msg.replace("_", "\\_")
-                        self.post_message(
-                            mtype=MessageType.SiteMessage,
-                            title=f"🏷️ 【清理无效做种 - 标签过滤】",
-                            text=exclude_labels_msg,
-                        )
-            logger.info("检测无效做种任务结束")
-            if self._detect_invalid_files:
-                self.detect_invalid_files()
+                        if exclude_categories_msg:
+                            sections.append(exclude_categories_msg.rstrip("\n"))
+                        if exclude_labels_msg:
+                            sections.append(exclude_labels_msg.rstrip("\n"))
+                notify_sections.append("\n\n".join(sections))
 
-    def detect_invalid_files(self):
+        logger.info("检测无效做种任务结束")
+        if self._detect_invalid_files:
+            self.detect_invalid_files(
+                collect_sections=notify_sections,
+                push=False,
+            )
+        # 合并为一条消息推送
+        if notify_sections:
+            merged_msg = "\n\n".join(notify_sections).replace("_", "\\_")
+            self.post_message(
+                mtype=MessageType.SiteMessage,
+                title="🧹 【清理无效做种】",
+                text=merged_msg,
+            )
+
+    def detect_invalid_files(self, collect_sections: Optional[List[str]] = None, push: bool = True):
         logger.info("开始检测未做种的无效源文件")
 
+        target_sections = collect_sections if collect_sections is not None else []
+        has_error = False
         all_torrents = []
 
-        for service in self.service_info.values():
-            downloader_name = service.name
-            downloader_obj = service.instance
-            if not downloader_obj:
-                logger.error(f"{self.LOG_TAG} 获取下载器失败 {downloader_name}")
-                continue
-            service_torrents = self.get_all_torrents(service)
-            all_torrents += service_torrents
+        services = self.service_info
+        if services:
+            for service in services.values():
+                downloader_name = service.name
+                downloader_obj = service.instance
+                if not downloader_obj:
+                    logger.error(f"{self.LOG_TAG} 获取下载器失败 {downloader_name}")
+                    continue
+                service_torrents = self.get_all_torrents(service, collect_sections=target_sections)
+                all_torrents += service_torrents
 
         source_path_map = {}
         source_paths = []
@@ -1201,11 +1210,15 @@ class CleanInvalidSeeddlovew(_PluginBase):
 
         if not self._download_dirs:
             logger.error("未配置下载目录，无法检测未做种无效源文件")
-            self.post_message(
-                mtype=MessageType.SiteMessage,
-                title=f"⚠️ 【检测无效源文件】",
-                text="未配置下载目录，无法检测未做种无效源文件",
-            )
+            text = "未配置下载目录，无法检测未做种无效源文件"
+            if collect_sections is not None:
+                collect_sections.append(text)
+            elif push:
+                self.post_message(
+                    mtype=MessageType.SiteMessage,
+                    title=f"⚠️ 【检测无效源文件】",
+                    text=text,
+                )
             return
 
         for path in self._download_dirs.split("\n"):
@@ -1275,11 +1288,8 @@ class CleanInvalidSeeddlovew(_PluginBase):
             # 判断source_path是否存在
             if not source_path.exists():
                 logger.error(f"{source_path} 不存在，无法检测未做种无效源文件")
-                self.post_message(
-                    mtype=MessageType.SiteMessage,
-                    title=f"❌ 【检测无效源文件】",
-                    text=f"路径 {source_path} 不存在，无法检测未做种无效源文件",
-                )
+                has_error = True
+                target_sections.append(f"❌ 路径 {source_path} 不存在，无法检测未做种无效源文件")
                 continue
 
             source_files = []
@@ -1345,22 +1355,31 @@ class CleanInvalidSeeddlovew(_PluginBase):
         else:
             message += f"✅ 未发现无效源文件，所有文件都在正常做种中\n"
         logger.info(message)
-        if self._notify:
-            message = message.replace("_", "\\_")
-            # 根据结果选择不同的标题和表情
-            if deleted_file_cnt > 0:
-                if self._delete_invalid_files:
-                    title = f"🧹 【清理无效源文件 - 已清理】"
+        if collect_sections is not None:
+            if self._notify:
+                collect_sections.append(message.rstrip("\n"))
+        else:
+            sections = list(target_sections)
+            if self._notify or has_error:
+                sections.append(message.rstrip("\n"))
+            if push and sections:
+                merged_msg = "\n\n".join(sections).replace("_", "\\_")
+                # 根据结果选择不同的标题和表情
+                if has_error:
+                    title = f"❌ 【检测无效源文件】"
+                elif deleted_file_cnt > 0:
+                    if self._delete_invalid_files:
+                        title = f"🧹 【清理无效源文件 - 已清理】"
+                    else:
+                        title = f"🔍 【检测无效源文件 - 发现问题】"
                 else:
-                    title = f"🔍 【检测无效源文件 - 发现问题】"
-            else:
-                title = f"✅ 【检测无效源文件 - 一切正常】"
+                    title = f"✅ 【检测无效源文件 - 一切正常】"
 
-            self.post_message(
-                mtype=MessageType.SiteMessage,
-                title=title,
-                text=message,
-            )
+                self.post_message(
+                    mtype=MessageType.SiteMessage,
+                    title=title,
+                    text=merged_msg,
+                )
         logger.info("检测无效源文件任务结束")
 
     def get_size(self, path: Path):
