@@ -29,7 +29,7 @@ class QbTorrentFixerdlovew(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     # 作者信息
     plugin_author = "dlovew"
     author_url = "https://github.com/dlovew"
@@ -406,64 +406,121 @@ class QbTorrentFixerdlovew(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        # 「数据」标签页：以表格展示已处理的混合种子
-        if not self._processed:
+        # 「数据」标签页：以卡片列表展示已处理的混合种子，长名称截断换行，避免撑乱界面
+        processed = [item for item in (self._processed or []) if isinstance(item, dict)]
+        if not processed:
             return [
                 {
-                    "component": "div",
-                    "text": "尚未处理过任何混合种子。点击下方「立即运行一次」开始扫描。",
-                    "props": {"class": "text-center"},
+                    "component": "VAlert",
+                    "props": {
+                        "type": "info",
+                        "variant": "tonal",
+                        "text": "尚未处理过任何混合种子。点击下方「立即运行一次」开始扫描。",
+                    },
                 }
             ]
-        processed = sorted(self._processed, key=lambda x: str(x.get("time") or ""), reverse=True)
-        rows = []
+        processed = sorted(processed, key=lambda x: str(x.get("time") or ""), reverse=True)
+        status_colors = {
+            "已修复": "success",
+            "修复失败": "error",
+            "仅通知": "info",
+            "待下载": "warning",
+            "已跳过": "warning",
+            "校验中": "info",
+        }
+
+        def chip(text: str, color: str = "grey") -> dict:
+            return {
+                "component": "VChip",
+                "props": {
+                    "size": "small",
+                    "variant": "tonal",
+                    "color": color,
+                    "style": "max-width:100%",
+                },
+                "text": text,
+            }
+
+        fixed_count = sum(1 for item in processed if item.get("fixed"))
+        pending_count = sum(
+            1 for item in processed
+            if str(item.get("status") or "") in ("待下载", "已跳过", "校验中")
+        )
+        summary = [
+            {
+                "component": "div",
+                "props": {"class": "text-subtitle-1 font-weight-medium"},
+                "text": f"已处理混合种子（{len(processed)}）",
+            },
+            chip(f"已修复 {fixed_count}", "success"),
+        ]
+        if pending_count:
+            summary.append(chip(f"待处理 {pending_count}", "warning"))
+
+        cards = []
         for item in processed:
-            status = item.get("status") or ("已修复" if item.get("fixed") else "仅通知")
-            rows.append({
-                "component": "tr",
-                "content": [
-                    {"component": "td", "text": item.get("time")},
-                    {"component": "td", "text": item.get("name")},
-                    {"component": "td", "text": item.get("downloader")},
-                    {"component": "td", "text": status},
-                    {"component": "td", "text": item.get("note") or "-"},
-                    {"component": "td", "text": f"{item.get('mixed')}/{item.get('total')}"},
-                ],
+            name = str(item.get("name") or "-")
+            status = str(item.get("status") or ("已修复" if item.get("fixed") else "仅通知"))
+            note = str(item.get("note") or "").strip()
+            content = [
+                {
+                    "component": "div",
+                    "props": {
+                        "class": "text-body-2 font-weight-medium",
+                        "title": name,
+                        "style": (
+                            "overflow-wrap:anywhere;word-break:break-word;"
+                            "display:-webkit-box;-webkit-line-clamp:2;"
+                            "-webkit-box-orient:vertical;overflow:hidden;"
+                            "line-height:1.4"
+                        ),
+                    },
+                    "text": name,
+                },
+                {
+                    "component": "div",
+                    "props": {"class": "d-flex align-center flex-wrap ga-2 mt-2"},
+                    "content": [
+                        chip(status, status_colors.get(status, "grey")),
+                        chip(str(item.get("downloader") or "-"), "grey"),
+                        chip(f"被取消 {item.get('mixed')}/{item.get('total')}", "warning"),
+                        {
+                            "component": "div",
+                            "props": {
+                                "class": "text-caption text-medium-emphasis",
+                                "style": "white-space:nowrap",
+                            },
+                            "text": str(item.get("time") or "-"),
+                        },
+                    ],
+                },
+            ]
+            if note:
+                content.append({
+                    "component": "div",
+                    "props": {
+                        "class": "text-caption text-medium-emphasis mt-1",
+                        "style": "overflow-wrap:anywhere;word-break:break-word",
+                    },
+                    "text": f"说明：{note}",
+                })
+            cards.append({
+                "component": "VCard",
+                "props": {"variant": "outlined", "class": "pa-3"},
+                "content": content,
             })
+
         return [
             {
-                "component": "VRow",
-                "content": [
-                    {
-                        "component": "VCol",
-                        "content": [
-                            {
-                                "component": "VTable",
-                                "props": {"hover": True},
-                                "content": [
-                                    {
-                                        "component": "thead",
-                                        "content": [
-                                            {
-                                                "component": "tr",
-                                                "content": [
-                                                    {"component": "th", "text": "处理时间"},
-                                                    {"component": "th", "text": "种子名称"},
-                                                    {"component": "th", "text": "下载器"},
-                                                    {"component": "th", "text": "状态"},
-                                                    {"component": "th", "text": "说明"},
-                                                    {"component": "th", "text": "被取消文件"},
-                                                ],
-                                            }
-                                        ],
-                                    },
-                                    {"component": "tbody", "content": rows},
-                                ],
-                            }
-                        ],
-                    }
-                ],
-            }
+                "component": "div",
+                "props": {"class": "d-flex align-center flex-wrap ga-2 mb-3"},
+                "content": summary,
+            },
+            {
+                "component": "div",
+                "props": {"style": "display:flex;flex-direction:column;gap:0.5rem"},
+                "content": cards,
+            },
         ]
 
     def stop_service(self):
