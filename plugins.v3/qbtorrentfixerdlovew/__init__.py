@@ -29,7 +29,7 @@ class QbTorrentFixerdlovew(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "3.1.2"
+    plugin_version = "3.1.3"
     # 作者信息
     plugin_author = "dlovew"
     author_url = "https://github.com/dlovew"
@@ -406,120 +406,276 @@ class QbTorrentFixerdlovew(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        # 「数据」标签页：以卡片列表展示已处理的混合种子，长名称截断换行，避免撑乱界面
+        # 「数据」标签页：苹果风格分组列表，长名称两行截断、说明自动换行
         processed = [item for item in (self._processed or []) if isinstance(item, dict)]
         if not processed:
             return [
                 {
-                    "component": "VAlert",
+                    "component": "div",
                     "props": {
-                        "type": "info",
-                        "variant": "tonal",
-                        "text": "尚未处理过任何混合种子。点击下方「立即运行一次」开始扫描。",
+                        "style": (
+                            "display:flex;flex-direction:column;align-items:center;"
+                            "justify-content:center;text-align:center;gap:6px;"
+                            "padding:32px 20px;border-radius:18px;"
+                            "background:rgba(128,128,128,0.08);"
+                            "border:1px solid rgba(128,128,128,0.14)"
+                        )
                     },
+                    "content": [
+                        {
+                            "component": "div",
+                            "props": {
+                                "class": "text-high-emphasis",
+                                "style": "font-size:15px;font-weight:600",
+                            },
+                            "text": "尚未处理过任何混合种子",
+                        },
+                        {
+                            "component": "div",
+                            "props": {
+                                "class": "text-medium-emphasis",
+                                "style": "font-size:12px",
+                            },
+                            "text": "点击下方「立即运行一次」开始扫描。",
+                        },
+                    ],
                 }
             ]
         processed = sorted(processed, key=lambda x: str(x.get("time") or ""), reverse=True)
-        status_colors = {
-            "已修复": "success",
-            "修复失败": "error",
-            "仅通知": "info",
-            "待下载": "warning",
-            "已跳过": "warning",
-            "校验中": "info",
+        # 苹果系统调色板：状态 -> (前景色, 胶囊背景色, 图标符号)
+        status_styles = {
+            "已修复": ("#30d158", "rgba(48, 209, 88, 0.16)", "✓"),
+            "修复失败": ("#ff453a", "rgba(255, 69, 58, 0.16)", "×"),
+            "待下载": ("#ff9f0a", "rgba(255, 159, 10, 0.16)", "↓"),
+            "已跳过": ("#ff9f0a", "rgba(255, 159, 10, 0.16)", "–"),
+            "校验中": ("#0a84ff", "rgba(10, 132, 255, 0.16)", "…"),
+            "仅通知": ("#0a84ff", "rgba(10, 132, 255, 0.16)", "i"),
         }
+        default_style = ("#8e8e93", "rgba(142, 142, 147, 0.18)", "•")
 
-        def chip(text: str, color: str = "grey") -> dict:
-            return {
-                "component": "VChip",
-                "props": {
-                    "size": "small",
-                    "variant": "tonal",
-                    "color": color,
-                    "style": "max-width:100%",
-                },
-                "text": text,
-            }
-
+        total = len(processed)
         fixed_count = sum(1 for item in processed if item.get("fixed"))
         pending_count = sum(
             1 for item in processed
             if str(item.get("status") or "") in ("待下载", "已跳过", "校验中")
         )
-        summary = [
-            {
-                "component": "div",
-                "props": {"class": "text-subtitle-1 font-weight-medium"},
-                "text": f"已处理混合种子（{len(processed)}）",
-            },
-            chip(f"已修复 {fixed_count}", "success"),
-        ]
-        if pending_count:
-            summary.append(chip(f"待处理 {pending_count}", "warning"))
 
-        cards = []
-        for item in processed:
+        def stat_tile(label: str, value: int, dot_color: str) -> dict:
+            return {
+                "component": "div",
+                "props": {
+                    "style": (
+                        "flex:1 1 0;min-width:0;padding:12px 14px;border-radius:16px;"
+                        "background:rgba(128,128,128,0.10);"
+                        "border:1px solid rgba(128,128,128,0.16)"
+                    )
+                },
+                "content": [
+                    {
+                        "component": "div",
+                        "props": {
+                            "style": (
+                                "display:flex;align-items:center;gap:6px;"
+                                "font-size:11px;letter-spacing:0.02em;line-height:1.3"
+                            )
+                        },
+                        "content": [
+                            {
+                                "component": "span",
+                                "props": {
+                                    "style": f"color:{dot_color};font-size:8px;line-height:1",
+                                },
+                                "text": "●",
+                            },
+                            {
+                                "component": "span",
+                                "props": {"class": "text-medium-emphasis"},
+                                "text": label,
+                            },
+                        ],
+                    },
+                    {
+                        "component": "div",
+                        "props": {
+                            "class": "text-high-emphasis",
+                            "style": (
+                                "font-size:24px;font-weight:600;letter-spacing:-0.02em;"
+                                "line-height:1.2;margin-top:5px;"
+                                "font-variant-numeric:tabular-nums"
+                            ),
+                        },
+                        "text": str(value),
+                    },
+                ],
+            }
+
+        rows = []
+        for index, item in enumerate(processed):
             name = str(item.get("name") or "-")
             status = str(item.get("status") or ("已修复" if item.get("fixed") else "仅通知"))
             note = str(item.get("note") or "").strip()
-            content = [
+            color, background, glyph = status_styles.get(status, default_style)
+            row_style = "display:flex;align-items:flex-start;gap:12px;padding:14px 16px"
+            if index > 0:
+                row_style += ";border-top:1px solid rgba(128,128,128,0.14)"
+
+            main_children = [
                 {
                     "component": "div",
                     "props": {
-                        "class": "text-body-2 font-weight-medium",
+                        "class": "text-high-emphasis",
                         "title": name,
                         "style": (
-                            "overflow-wrap:anywhere;word-break:break-word;"
+                            "font-size:15px;font-weight:600;letter-spacing:-0.01em;"
+                            "line-height:1.42;overflow-wrap:anywhere;word-break:break-word;"
                             "display:-webkit-box;-webkit-line-clamp:2;"
-                            "-webkit-box-orient:vertical;overflow:hidden;"
-                            "line-height:1.4"
+                            "-webkit-box-orient:vertical;overflow:hidden"
                         ),
                     },
                     "text": name,
                 },
                 {
                     "component": "div",
-                    "props": {"class": "d-flex align-center flex-wrap ga-2 mt-2"},
-                    "content": [
-                        chip(status, status_colors.get(status, "grey")),
-                        chip(str(item.get("downloader") or "-"), "grey"),
-                        chip(f"被取消 {item.get('mixed')}/{item.get('total')}", "warning"),
-                        {
-                            "component": "div",
-                            "props": {
-                                "class": "text-caption text-medium-emphasis",
-                                "style": "white-space:nowrap",
-                            },
-                            "text": str(item.get("time") or "-"),
-                        },
-                    ],
+                    "props": {
+                        "class": "text-medium-emphasis",
+                        "style": "font-size:12px;line-height:1.4;margin-top:5px",
+                    },
+                    "text": (
+                        f"{item.get('downloader') or '-'} · "
+                        f"被取消 {item.get('mixed')}/{item.get('total')}"
+                    ),
                 },
             ]
             if note:
-                content.append({
+                main_children.append({
                     "component": "div",
                     "props": {
-                        "class": "text-caption text-medium-emphasis mt-1",
-                        "style": "overflow-wrap:anywhere;word-break:break-word",
+                        "class": "text-medium-emphasis",
+                        "style": (
+                            "font-size:12px;line-height:1.45;margin-top:3px;"
+                            "overflow-wrap:anywhere;word-break:break-word"
+                        ),
                     },
-                    "text": f"说明：{note}",
+                    "text": note,
                 })
-            cards.append({
-                "component": "VCard",
-                "props": {"variant": "outlined", "class": "pa-3"},
-                "content": content,
+
+            rows.append({
+                "component": "div",
+                "props": {"style": row_style},
+                "content": [
+                    {
+                        "component": "div",
+                        "props": {
+                            "style": (
+                                "flex:0 0 36px;width:36px;height:36px;border-radius:10px;"
+                                "display:flex;align-items:center;justify-content:center;"
+                                f"background:{background};color:{color};"
+                                "font-size:16px;font-weight:700;line-height:1;margin-top:1px"
+                            )
+                        },
+                        "text": glyph,
+                    },
+                    {
+                        "component": "div",
+                        "props": {"style": "flex:1 1 auto;min-width:0"},
+                        "content": main_children,
+                    },
+                    {
+                        "component": "div",
+                        "props": {
+                            "style": (
+                                "flex:0 0 auto;display:flex;flex-direction:column;"
+                                "align-items:flex-end;gap:6px"
+                            )
+                        },
+                        "content": [
+                            {
+                                "component": "span",
+                                "props": {
+                                    "style": (
+                                        f"display:inline-block;padding:3px 10px;"
+                                        f"border-radius:999px;background:{background};"
+                                        f"color:{color};font-size:11px;font-weight:600;"
+                                        "white-space:nowrap;line-height:1.5"
+                                    )
+                                },
+                                "text": status,
+                            },
+                            {
+                                "component": "span",
+                                "props": {
+                                    "class": "text-medium-emphasis",
+                                    "style": (
+                                        "font-size:11px;white-space:nowrap;line-height:1.3;"
+                                        "opacity:0.65;font-variant-numeric:tabular-nums"
+                                    ),
+                                },
+                                "text": str(item.get("time") or "-"),
+                            },
+                        ],
+                    },
+                ],
             })
 
         return [
             {
                 "component": "div",
-                "props": {"class": "d-flex align-center flex-wrap ga-2 mb-3"},
-                "content": summary,
+                "props": {
+                    "style": (
+                        "display:flex;align-items:flex-end;justify-content:space-between;"
+                        "gap:12px;flex-wrap:wrap;margin-bottom:12px"
+                    )
+                },
+                "content": [
+                    {
+                        "component": "div",
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {
+                                    "class": "text-high-emphasis",
+                                    "style": (
+                                        "font-size:20px;font-weight:700;"
+                                        "letter-spacing:-0.02em;line-height:1.25"
+                                    ),
+                                },
+                                "text": "已处理混合种子",
+                            },
+                            {
+                                "component": "div",
+                                "props": {
+                                    "class": "text-medium-emphasis",
+                                    "style": "font-size:12px;margin-top:4px;line-height:1.4",
+                                },
+                                "text": f"按处理时间倒序 · 共 {total} 条记录",
+                            },
+                        ],
+                    }
+                ],
             },
             {
                 "component": "div",
-                "props": {"style": "display:flex;flex-direction:column;gap:0.5rem"},
-                "content": cards,
+                "props": {
+                    "style": (
+                        "display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap"
+                    )
+                },
+                "content": [
+                    stat_tile("全部记录", total, "#8e8e93"),
+                    stat_tile("已修复", fixed_count, "#30d158"),
+                    stat_tile("待处理", pending_count, "#ff9f0a"),
+                ],
+            },
+            {
+                "component": "div",
+                "props": {
+                    "style": (
+                        "border-radius:18px;background:rgba(128,128,128,0.08);"
+                        "border:1px solid rgba(128,128,128,0.14);overflow:hidden;"
+                        "box-shadow:0 10px 30px rgba(0,0,0,0.18)"
+                    )
+                },
+                "content": rows,
             },
         ]
 
