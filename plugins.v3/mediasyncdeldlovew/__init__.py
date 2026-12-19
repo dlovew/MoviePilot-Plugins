@@ -27,7 +27,7 @@ class MediaSyncDeldlovew(_PluginBase):
     # 插件图标
     plugin_icon = "mediasyncdel.png"
     # 插件版本，必须和 package.v3.json 中保持一致
-    plugin_version = "3.0.7"
+    plugin_version = "3.0.8"
     # 插件作者
     plugin_author = "dlovew"
     # 作者主页
@@ -1215,6 +1215,55 @@ class MediaSyncDeldlovew(_PluginBase):
         return False if queried else None
 
     @staticmethod
+    def __seed_history_plugin_ids() -> List[str]:
+        """V3 插件数据按插件类名隔离，兼容官方与本仓库的 IYUU 辅种插件标识。"""
+        return ["IYUUAutoSeed", "IYUUAutoSeeddlovew"]
+
+    def __get_seed_history(self, torrent_hash: str) -> Tuple[Any, Optional[str]]:
+        """按多个插件标识读取同一 hash 的辅种历史，返回数据与命中的插件标识。"""
+        for plugin_id in self.__seed_history_plugin_ids():
+            data = self.get_data(key=torrent_hash, plugin_id=plugin_id)
+            if data:
+                return data, plugin_id
+        return [], None
+
+    def __remove_torrent(self, torrent_hash: str, downloader: Optional[str] = None,
+                         delete_file: bool = False) -> bool:
+        """
+        删除下载任务并确认结果。
+
+        源文件已由插件自行清理时不再让下载器删文件（delete_file=False），避免下载器
+        重复删文件或与硬链接/其他种子竞态；请求后按 hash 回查下载器确认真实结果，
+        未生效时重试一次，仍失败返回 False 交由待处理列表处理。
+        """
+        if not torrent_hash:
+            return True
+        target = downloader or self._default_downloader
+        last_error: Optional[Exception] = None
+        for attempt in (1, 2):
+            removed_flag = False
+            try:
+                removed_flag = bool(self.chain.remove_torrents(
+                    hashs=torrent_hash,
+                    delete_file=delete_file,
+                    downloader=target))
+            except Exception as e:
+                last_error = e
+                logger.warning(f"删除种子 {torrent_hash} 第 {attempt} 次请求异常：{e}")
+            exists = self.__torrent_exists(downloader=target, torrent_hash=torrent_hash)
+            if exists is False:
+                return True
+            if exists is True:
+                logger.warning(f"删除种子 {torrent_hash} 第 {attempt} 次未生效，下载器中仍存在")
+                continue
+            if removed_flag:
+                return True
+            logger.warning(f"删除种子 {torrent_hash} 第 {attempt} 次未被下载器确认")
+        if last_error:
+            logger.error(f"删除种子 {torrent_hash} 失败：{last_error}")
+        return False
+
+    @staticmethod
     def __dedupe_pending(items: list) -> list:
         """按 hash + 源文件去重，避免同一条失败记录反复堆叠。"""
         seen = set()
@@ -1250,32 +1299,38 @@ class MediaSyncDeldlovew(_PluginBase):
 
             # 根据种子hash查询所有下载器文件记录
             download_files = self._downloadhis.get_files_by_hash(download_hash=torrent_hash)
+            file_still_exists = bool(src and Path(src).exists())
             if not download_files:
                 # 下载历史里没有文件记录：要么下载历史从未同步，要么种子早已被手动删除。
-                # 后者没有可处理的内容，不能一直挂在待处理列表里。
+                # 种子已不存在时视为删除完成；种子仍在但源文件已被删（例如待处理重试、
+                # 下载历史缺失）时直接执行删种，否则会永远卡在待处理列表里。
                 if self.__torrent_exists(downloader=download,
                                          torrent_hash=torrent_hash) is False:
                     logger.warning(
                         f"种子任务 {torrent_hash} 无下载文件记录且下载器中已不存在，视为删除完成")
                     return False, True, []
-                logger.error(
-                    f"未查询到种子任务 {torrent_hash} 存在文件记录，未执行下载器文件同步或该种子已被删除")
-                return False, False, 0
-
-            # 查询未删除数
-            no_del_cnt = 0
-            for download_file in download_files:
-                if download_file and download_file.state and int(download_file.state) == 1:
-                    no_del_cnt += 1
-
-            if no_del_cnt > 0:
+                if file_still_exists:
+                    logger.error(
+                        f"未查询到种子任务 {torrent_hash} 存在文件记录，未执行下载器文件同步或该种子已被删除")
+                    return False, False, 0
                 logger.info(
-                    f"查询种子任务 {torrent_hash} 存在 {no_del_cnt} 个未删除文件，执行暂停种子操作")
-                delete_flag = False
-            else:
-                logger.info(
-                    f"查询种子任务 {torrent_hash} 文件已全部删除，执行删除种子操作")
+                    f"种子任务 {torrent_hash} 无下载文件记录但源文件已不存在，执行删除种子操作")
                 delete_flag = True
+            else:
+                # 查询未删除数
+                no_del_cnt = 0
+                for download_file in download_files:
+                    if download_file and download_file.state and int(download_file.state) == 1:
+                        no_del_cnt += 1
+
+                if no_del_cnt > 0:
+                    logger.info(
+                        f"查询种子任务 {torrent_hash} 存在 {no_del_cnt} 个未删除文件，执行暂停种子操作")
+                    delete_flag = False
+                else:
+                    logger.info(
+                        f"查询种子任务 {torrent_hash} 文件已全部删除，执行删除种子操作")
+                    delete_flag = True
 
             # 如果有转种记录，则删除转种后的下载任务
             if transfer_history and isinstance(transfer_history, dict):
@@ -1285,24 +1340,27 @@ class MediaSyncDeldlovew(_PluginBase):
 
                 # 删除种子
                 if delete_flag:
-                    # 删除转种记录
-                    self.del_data(key=history_key, plugin_id=plugin_id)
-
                     # 转种后未删除源种时，同步删除源种
                     if not delete_source:
                         logger.info(f"{history_key} 转种时未删除源下载任务，开始删除源下载任务…")
 
                         # 删除源种子
                         logger.info(f"删除源下载器下载任务：{self._default_downloader} - {torrent_hash}")
-                        self.chain.remove_torrents(torrent_hash)
+                        if not self.__remove_torrent(torrent_hash,
+                                                     downloader=self._default_downloader,
+                                                     delete_file=file_still_exists):
+                            raise RuntimeError(f"删除源下载任务失败：{torrent_hash}")
                         handle_torrent_hashs.append(torrent_hash)
 
                     # 删除转种后任务
                     logger.info(f"删除转种后下载任务：{download} - {download_id}")
-                    # 删除转种后下载任务
-                    self.chain.remove_torrents(hashs=torrent_hash,
-                                               downloader=download)
+                    if not self.__remove_torrent(download_id,
+                                                 downloader=download,
+                                                 delete_file=file_still_exists):
+                        raise RuntimeError(f"删除转种后下载任务失败：{download_id}")
                     handle_torrent_hashs.append(download_id)
+                    # 删除转种记录
+                    self.del_data(key=history_key, plugin_id=plugin_id)
                 else:
                     # 暂停种子
                     # 转种后未删除源种时，同步暂停源种
@@ -1315,7 +1373,7 @@ class MediaSyncDeldlovew(_PluginBase):
                         handle_torrent_hashs.append(torrent_hash)
 
                     logger.info(f"暂停转种后下载任务：{download} - {download_id}")
-                    # 删除转种后下载任务
+                    # 暂停转种后下载任务
                     self.chain.stop_torrents(hashs=download_id, downloader=download)
                     handle_torrent_hashs.append(download_id)
             else:
@@ -1323,7 +1381,10 @@ class MediaSyncDeldlovew(_PluginBase):
                 if delete_flag:
                     # 删除源种子
                     logger.info(f"删除源下载器下载任务：{download} - {download_id}")
-                    self.chain.remove_torrents(download_id)
+                    if not self.__remove_torrent(download_id,
+                                                 downloader=download,
+                                                 delete_file=file_still_exists):
+                        raise RuntimeError(f"删除下载任务失败：{download_id}")
                 else:
                     # 暂停源种子
                     logger.info(f"暂停源下载器下载任务：{download} - {download_id}")
@@ -1352,6 +1413,8 @@ class MediaSyncDeldlovew(_PluginBase):
         处理合集
         """
         try:
+            if not download_files:
+                return handle_torrent_hashs
             src_download_files = self._downloadhis.get_files_by_fullpath(fullpath=src)
             if src_download_files:
                 for download_file in src_download_files:
@@ -1377,8 +1440,11 @@ class MediaSyncDeldlovew(_PluginBase):
 
                             # 删除合集种子
                             if delete_flag:
-                                self.chain.remove_torrents(hashs=download_file.download_hash,
-                                                           downloader=download_file.downloader)
+                                if not self.__remove_torrent(download_file.download_hash,
+                                                             downloader=download_file.downloader):
+                                    logger.error(
+                                        f"删除合集种子失败 {download_file.downloader} {download_file.download_hash}")
+                                    continue
                                 logger.info(f"删除合集种子 {download_file.downloader} {download_file.download_hash}")
                             else:
                                 # 暂停合集种子
@@ -1413,12 +1479,11 @@ class MediaSyncDeldlovew(_PluginBase):
         visited.add(key)
 
         history_key = download_id
-        plugin_id = "IYUUAutoSeed"
-        seed_history = self.get_data(key=history_key,
-                                     plugin_id=plugin_id) or []
+        seed_history, plugin_id = self.__get_seed_history(history_key)
         logger.info(f"查询到 {history_key} 辅种历史 {seed_history}")
 
         if seed_history and isinstance(seed_history, list):
+            kept_history = []
             for history in seed_history:
                 if not isinstance(history, dict):
                     continue
@@ -1429,19 +1494,23 @@ class MediaSyncDeldlovew(_PluginBase):
                 if not isinstance(torrents, list):
                     torrents = [torrents]
 
+                kept_torrents = []
                 for torrent in torrents:
                     torrent_key = str(torrent)
                     if torrent_key in visited:
                         continue
-                    if torrent_key not in [str(x) for x in handle_torrent_hashs]:
-                        handle_torrent_hashs.append(torrent)
                     if delete_flag:
                         logger.info(f"删除辅种：{downloader} - {torrent}")
-                        self.chain.remove_torrents(hashs=torrent,
-                                                   downloader=downloader)
+                        if not self.__remove_torrent(torrent, downloader=downloader):
+                            logger.error(f"删除辅种失败：{downloader} - {torrent}")
+                            kept_torrents.append(torrent)
+                            visited.add(torrent_key)
+                            continue
                     else:
                         self.chain.stop_torrents(hashs=torrent, downloader=downloader)
                         logger.info(f"辅种：{downloader} - {torrent} 暂停")
+                    if torrent_key not in [str(x) for x in handle_torrent_hashs]:
+                        handle_torrent_hashs.append(torrent)
 
                     handle_torrent_hashs = self.__del_seed(
                         download_id=torrent,
@@ -1449,9 +1518,19 @@ class MediaSyncDeldlovew(_PluginBase):
                         handle_torrent_hashs=handle_torrent_hashs,
                         visited=visited)
 
-            if delete_flag:
-                self.del_data(key=history_key,
-                              plugin_id=plugin_id)
+                if delete_flag and kept_torrents:
+                    kept_entry = dict(history)
+                    kept_entry["torrents"] = kept_torrents
+                    kept_history.append(kept_entry)
+
+            if delete_flag and plugin_id:
+                if kept_history:
+                    self.save_data(key=history_key,
+                                   value=kept_history,
+                                   plugin_id=plugin_id)
+                else:
+                    self.del_data(key=history_key,
+                                  plugin_id=plugin_id)
         return handle_torrent_hashs
 
     def get_state(self):
